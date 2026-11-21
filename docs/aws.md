@@ -10,9 +10,8 @@
 - A local NVMe disk mounted at `/data` on every storage and coordinator host.
 - Docker on every host, usable by `ssh_user` without sudo.
 - The SeatSafe image pulled on every host (the `image` of the inventory), built from a commit that has `cmd/clusterctl`.
-- `/opt/seatsafe` on every host, writable by `ssh_user`.
-- `ssh_user` (ec2-user) with passwordless sudo. clusterctl uses sudo for `iptables` only.
-- Security group: ports 7000 (gRPC) and 8080 (health, metrics) open between all hosts, and ssh open to wherever clusterctl runs.
+- `ssh_user` (ec2-user) with passwordless sudo. clusterctl uses sudo for `iptables`, and to make `/opt/seatsafe` if it is missing (`push` then gives it to `ssh_user`).
+- Security group: ports 7000 (gRPC) and 8080 (health, metrics) open between all hosts, and ssh open to wherever clusterctl runs. Ports 9090 and 3000 of the monitor need not be open: reach them through ssh (below).
 - chrony running on the load generator hosts (it is on Amazon Linux by default).
 - `deploy/aws/inventory.yaml`, in the format of `deploy/aws/inventory.example.yaml`.
 
@@ -71,7 +70,18 @@ bin/clusterctl status
 
 **Smaller clusters.** `gen -shards N` uses the first N shards and `gen -replicas N` the first N nodes of every group (`-replicas 1` is single-node). Every later command works on the layout `gen` last wrote. `down -all` also stops the hosts a smaller layout does not use.
 
-**Other commands.** `up`, `down`, `logs <host>`, `prom` (prints `prometheus.yml`; `push` copies it to the monitor host as `/opt/seatsafe/prometheus.yml`).
+**Other commands.** `up`, `down`, `logs <host>`, `prom` (prints `prometheus.yml`).
+
+**Monitoring.** `gen` also writes the Grafana provisioning (the repository's SeatSafe dashboards from `deploy/grafana`, and a Prometheus data source), and `push` copies it and `prometheus.yml` to the monitor host. Then:
+
+```sh
+bin/clusterctl monitor up     # Prometheus and Grafana as containers on the monitor host; waits until both answer
+ssh -L 3000:localhost:3000 -L 9090:localhost:9090 ec2-user@<monitor public address>
+# Grafana at http://localhost:3000 (anonymous, read-only), folder SeatSafe
+bin/clusterctl monitor down   # removes both containers, and Prometheus' data with them
+```
+
+Both use host networking and restart with Docker. The images are those of `docker-compose.yml`. Run `push` and `monitor up` again after a `gen` that changes the hosts.
 
 ### Benchmarks
 
@@ -86,7 +96,7 @@ A run is one load from every load generator host at once:
 1. The cluster is reset.
 2. Every load generator's clock offset and error bound are read (`chronyc tracking`) and written to the run's `clock.json`.
 3. One baseline read of the seats is taken.
-4. The workers start at the same wall-clock time, each against a router of its own, with the rate shared out. Fresh-seat workers never ask for the same seat.
+4. The workers start at the same wall-clock time, with the rate shared out. Every worker is given every router (`loadgen -router`): worker i starts on router i, and moves on to the next one when a call gets UNAVAILABLE, a connection error or a timeout, retrying the order there with the same request_id. Fresh-seat workers never ask for the same seat.
 5. One final read is taken, and the workers' results are merged: HdrHistograms, per-second series and histories.
 6. The audit and the Porcupine bookings check run once, on the merged result.
 
@@ -131,6 +141,11 @@ bin/clusterctl fetch -name nov21          # copies the results to results/nov21
 
 **Every run** gets the audit and the bookings verdict, one row in `summary.md`, and totals. An az-outage run also reports every group's failover and the share of orders answered during the outage.
 
+**Failover** is measured twice, and neither is polled (a poll is a `docker exec` or an ssh connection per node, about 0.5 s on Docker Desktop):
+
+- *Raft side:* from the fault's own event (the `docker events` kill, pause or network disconnect on the target's host; for an `iptables` partition, the host's clock as the rules go in) to when the last of the group's other nodes learned of the new leader (`seatsafe_raft_leader_since_seconds`). Read once, near the end of the fault.
+- *Client side:* from the load generators' history, the longest any order to the group, first sent during the fault, waited from its first attempt to its answer, retries included. Its resolution, the spacing of the group's orders just before, is in `fault.txt`.
+
 **Partitions cannot lock anyone out.**
 
 - The rules go in a chain of their own (`SEATSAFE_CHAOS`) and name only the private addresses of the other storage, coordinator and router hosts. No rule matches a load generator, the monitor or the machine clusterctl runs from, and no policy or other chain is changed.
@@ -156,6 +171,7 @@ docker build -t seatsafe:dev .
 C="bin/clusterctl -inventory deploy/aws/inventory.local.yaml -dir results/local/gen"
 $C gen && $C push && $C reset && $C status
 $C bench -preset fresh-at-rate -rate 300 -duration 20s -repeats 1 -lead 6s
+$C monitor up && $C monitor down
 $C campaign -runs 9 -seed 1 -lead 6s
 $C down
 ```
@@ -165,3 +181,4 @@ What differs from AWS:
 - A partition takes the container off the Docker network. The `iptables` commands are covered by tests of the exact command text, and were run against a kernel in a throwaway container (rules added, removed, and removed by the timer). They have not run between two real hosts yet.
 - There is one clock, so nothing is widened.
 - Per-host CPU and disk numbers are those of the one machine, or missing.
+- `monitor up` puts Prometheus and Grafana on the cluster's Docker network and publishes them at http://localhost:9090 and http://localhost:3000.
