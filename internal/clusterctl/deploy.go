@@ -114,14 +114,26 @@ func hasGroup(h inventory.Host) bool {
 	return h.Role == inventory.Storage || h.Role == inventory.Coordinator
 }
 
+// makeConfigDir is the command that makes a host's config directory. On a
+// real machine it is under /opt, which the ssh user cannot write: if it is
+// missing it is made with sudo and given to the ssh user.
+func (c *Ctl) makeConfigDir(dir string) string {
+	mk := "mkdir -p " + shq(dir+"/seed") + " " + shq(dir+"/results")
+	if c.local() {
+		return mk
+	}
+	return fmt.Sprintf(`[ -d %s ] || { sudo mkdir -p %s && sudo chown "$(id -un):$(id -gn)" %s; } && %s`, shq(dir), shq(dir), shq(dir), mk)
+}
+
 // Push copies the generated files to every host: the env file and the shard
 // map to the nodes, a storage node's own seed file, everything a load
-// generator needs to pick seats, and prometheus.yml to the monitor.
+// generator needs to pick seats, and prometheus.yml to the monitor. A
+// missing config directory is made first.
 func (c *Ctl) Push(ctx context.Context) error {
 	shards := c.Inv.Shards()
 	return each(c.Inv.Hosts, func(h inventory.Host) error {
 		dir := c.ConfigDir(h)
-		if _, err := c.Exec.Run(ctx, h, "mkdir -p "+shq(dir+"/seed")+" "+shq(dir+"/results")); err != nil {
+		if _, err := c.Exec.Run(ctx, h, c.makeConfigDir(dir)); err != nil {
 			return err
 		}
 		type file struct{ local, remote string }

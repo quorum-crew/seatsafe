@@ -196,14 +196,17 @@ func TestPush(t *testing.T) {
 	if err := c.Push(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	// /opt/seatsafe is made with sudo, and given to the ssh user, only if
+	// it is not there.
+	mk := `[ -d /opt/seatsafe ] || { sudo mkdir -p /opt/seatsafe && sudo chown "$(id -un):$(id -gn)" /opt/seatsafe; } && mkdir -p /opt/seatsafe/seed /opt/seatsafe/results`
 	for host, want := range map[string][]string{
-		"shard2-node3": {"mkdir -p /opt/seatsafe/seed /opt/seatsafe/results", "copy gen/seed/shard2.json -> /opt/seatsafe/seed/shard2.json",
+		"shard2-node3": {mk, "copy gen/seed/shard2.json -> /opt/seatsafe/seed/shard2.json",
 			"copy gen/shardmap.json -> /opt/seatsafe/shardmap.json", "copy gen/hosts/shard2-node3/env -> /opt/seatsafe/env"},
-		"coord-1":  {"mkdir -p /opt/seatsafe/seed /opt/seatsafe/results", "copy gen/shardmap.json -> /opt/seatsafe/shardmap.json", "copy gen/hosts/coord-1/env -> /opt/seatsafe/env"},
-		"router-2": {"mkdir -p /opt/seatsafe/seed /opt/seatsafe/results", "copy gen/shardmap.json -> /opt/seatsafe/shardmap.json", "copy gen/hosts/router-2/env -> /opt/seatsafe/env"},
-		"loadgen-1": {"mkdir -p /opt/seatsafe/seed /opt/seatsafe/results", "copy gen/seed/shard1.json -> /opt/seatsafe/seed/shard1.json",
+		"coord-1":  {mk, "copy gen/shardmap.json -> /opt/seatsafe/shardmap.json", "copy gen/hosts/coord-1/env -> /opt/seatsafe/env"},
+		"router-2": {mk, "copy gen/shardmap.json -> /opt/seatsafe/shardmap.json", "copy gen/hosts/router-2/env -> /opt/seatsafe/env"},
+		"loadgen-1": {mk, "copy gen/seed/shard1.json -> /opt/seatsafe/seed/shard1.json",
 			"copy gen/seed/shard2.json -> /opt/seatsafe/seed/shard2.json", "copy gen/seed/shard3.json -> /opt/seatsafe/seed/shard3.json", "copy gen/shardmap.json -> /opt/seatsafe/shardmap.json"},
-		"monitor": {"mkdir -p /opt/seatsafe/seed /opt/seatsafe/results", "copy gen/prometheus.yml -> /opt/seatsafe/prometheus.yml"},
+		"monitor": {mk, "copy gen/prometheus.yml -> /opt/seatsafe/prometheus.yml"},
 	} {
 		if got := f.On(host); strings.Join(got, "\n") != strings.Join(want, "\n") {
 			t.Fatalf("%s:\n%s\nwant:\n%s", host, strings.Join(got, "\n"), strings.Join(want, "\n"))
@@ -214,6 +217,17 @@ func TestPush(t *testing.T) {
 		if strings.Contains(call.Cmd, "-> /data") || strings.Contains(call.Cmd, "mkdir -p /data") {
 			t.Fatalf("push wrote under /data: %+v", call)
 		}
+	}
+
+	// On one machine the config directory is the user's own: no sudo.
+	local := example(t)
+	local.Executor, local.ConfigDir = inventory.ExecLocal, t.TempDir()
+	lc, err := New(local, "gen", &Fake{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := lc.makeConfigDir("/x"); got != "mkdir -p /x/seed /x/results" {
+		t.Fatalf("local: %s", got)
 	}
 }
 
