@@ -206,7 +206,7 @@ func TestPush(t *testing.T) {
 		"router-2": {mk, "copy gen/shardmap.json -> /opt/seatsafe/shardmap.json", "copy gen/hosts/router-2/env -> /opt/seatsafe/env"},
 		"loadgen-1": {mk, "copy gen/seed/shard1.json -> /opt/seatsafe/seed/shard1.json",
 			"copy gen/seed/shard2.json -> /opt/seatsafe/seed/shard2.json", "copy gen/seed/shard3.json -> /opt/seatsafe/seed/shard3.json", "copy gen/shardmap.json -> /opt/seatsafe/shardmap.json"},
-		"monitor": {mk, "copy gen/prometheus.yml -> /opt/seatsafe/prometheus.yml"},
+		"monitor": {mk, "rm -rf /opt/seatsafe/grafana", "copy gen/prometheus.yml -> /opt/seatsafe/prometheus.yml", "copy gen/grafana -> /opt/seatsafe/grafana"},
 	} {
 		if got := f.On(host); strings.Join(got, "\n") != strings.Join(want, "\n") {
 			t.Fatalf("%s:\n%s\nwant:\n%s", host, strings.Join(got, "\n"), strings.Join(want, "\n"))

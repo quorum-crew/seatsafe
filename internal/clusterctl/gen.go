@@ -167,7 +167,8 @@ func Dataset(inv *inventory.Inventory, seats int) datagen.Config {
 
 // Gen writes everything a cluster needs into dir: shardmap.json, the seed
 // files, one env file per node host (hosts/<name>/env), prometheus.yml and
-// layout.json. It returns the hosts of the layout.
+// the Grafana provisioning (grafana/) for the monitor, and layout.json. It
+// returns the hosts of the layout.
 func Gen(full *inventory.Inventory, dir string, l Layout) (*inventory.Inventory, error) {
 	inv, err := full.Layout(l.Shards, l.Replicas)
 	if err != nil {
@@ -201,6 +202,9 @@ func Gen(full *inventory.Inventory, dir string, l Layout) (*inventory.Inventory,
 		}
 	}
 	if err := os.WriteFile(filepath.Join(dir, "prometheus.yml"), []byte(Prometheus(inv)), 0o644); err != nil {
+		return nil, err
+	}
+	if err := writeGrafana(inv, dir); err != nil {
 		return nil, err
 	}
 	b, _ := json.MarshalIndent(l, "", "  ")

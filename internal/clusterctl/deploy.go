@@ -127,8 +127,8 @@ func (c *Ctl) makeConfigDir(dir string) string {
 
 // Push copies the generated files to every host: the env file and the shard
 // map to the nodes, a storage node's own seed file, everything a load
-// generator needs to pick seats, and prometheus.yml to the monitor. A
-// missing config directory is made first.
+// generator needs to pick seats, and prometheus.yml and the Grafana
+// provisioning to the monitor. A missing config directory is made first.
 func (c *Ctl) Push(ctx context.Context) error {
 	shards := c.Inv.Shards()
 	return each(c.Inv.Hosts, func(h inventory.Host) error {
@@ -150,7 +150,13 @@ func (c *Ctl) Push(ctx context.Context) error {
 				files = append(files, seed(s))
 			}
 		case inventory.Monitor:
-			files = append(files, file{filepath.Join(c.Dir, "prometheus.yml"), dir + "/prometheus.yml"})
+			// A directory is copied into a fresh path, so that scp does not
+			// nest it inside the old one.
+			if _, err := c.Exec.Run(ctx, h, "rm -rf "+shq(dir+"/grafana")); err != nil {
+				return err
+			}
+			files = append(files, file{filepath.Join(c.Dir, "prometheus.yml"), dir + "/prometheus.yml"},
+				file{filepath.Join(c.Dir, "grafana"), dir + "/grafana"})
 		}
 		if h.Role != inventory.Monitor {
 			files = append(files, file{filepath.Join(c.Dir, "shardmap.json"), dir + "/shardmap.json"})

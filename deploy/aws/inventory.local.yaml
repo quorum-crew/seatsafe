@@ -32,3 +32,4 @@ hosts:
   - {name: router-2, role: router, az: zone-2, private_ip: router-2}
   - {name: loadgen-1, role: loadgen, az: zone-1, private_ip: loadgen-1}
   - {name: loadgen-2, role: loadgen, az: zone-2, private_ip: loadgen-2}
+  - {name: monitor, role: monitor, az: zone-1, private_ip: monitor}

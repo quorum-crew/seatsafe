@@ -52,6 +52,7 @@ const usage = `usage: clusterctl [-inventory file] [-dir dir] [-dry-run] [-ssh-p
   status           role, leader, term, applied index, restarts and disk of every node
   logs <host>      the end of a host's container log
   prom             print prometheus.yml for the monitor host
+  monitor up|down  start (or remove) Prometheus and Grafana, with the SeatSafe dashboards, on the monitor host
   presets          list the benchmark presets
   bench            run a preset from every load generator host, repeated, with a summary table
   campaign         chaos campaign: faults under load, audit and bookings verdict per run; resumable
@@ -197,6 +198,21 @@ func main() {
 		_ = fs.Parse(args)
 		useLayout()
 		fmt.Print(clusterctl.Prometheus(c.Inv))
+
+	case "monitor":
+		_ = fs.Parse(args)
+		useLayout()
+		switch fs.Arg(0) {
+		case "up":
+			where, err := c.MonitorUp(ctx)
+			check(err)
+			log.Printf("monitor up: %s", where)
+		case "down":
+			check(c.MonitorDown(ctx))
+			log.Printf("monitor down")
+		default:
+			log.Fatal("usage: clusterctl monitor up|down (after gen and push)")
+		}
 
 	case "bench":
 		var o clusterctl.BenchOptions
