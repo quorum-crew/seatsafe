@@ -144,6 +144,10 @@ type Status struct {
 	SnapshotIndex uint64
 	Commit        uint64
 	Applied       uint64
+	// LeaderSince is when this node learned of its current leader: the
+	// Ready that first named it. Zero when no leader is known. Chaos runs
+	// read it to time a failover without polling.
+	LeaderSince time.Time
 
 	// Followers is filled on the leader only: how far each follower's log
 	// has caught up. Used for replication-lag metrics.
@@ -196,6 +200,12 @@ type Node struct {
 	// persisted (loaded at a restart).
 	leading   bool
 	hardState raftpb.HardState
+	// loopLead is the leader the last SoftState named, owned by the Raft
+	// loop. sinceLead and leaderSince are that leader and when it was first
+	// named (UnixNano), for Status to read.
+	loopLead    uint64
+	sinceLead   atomic.Uint64
+	leaderSince atomic.Int64
 
 	stop     chan struct{}
 	done     chan struct{}
@@ -393,6 +403,7 @@ type applyBatch struct {
 func (n *Node) handleReady(rd raft.Ready) (applyBatch, error) {
 	if rd.SoftState != nil {
 		n.leading = rd.SoftState.RaftState == raft.StateLeader
+		n.noteLeader(rd.SoftState.Lead, time.Now())
 	}
 	first, rest := n.sendFirst(rd)
 	early, late := n.splitCommitted(rd)
@@ -704,6 +715,16 @@ func raiseTo(v *atomic.Uint64, x uint64) {
 	}
 }
 
+// noteLeader records when the Raft loop first saw lead as the leader.
+func (n *Node) noteLeader(lead uint64, now time.Time) {
+	if lead == n.loopLead {
+		return
+	}
+	n.loopLead = lead
+	n.leaderSince.Store(now.UnixNano())
+	n.sinceLead.Store(lead)
+}
+
 // leadershipChanged records a SoftState change and reports whether pending
 // proposals should be failed: the known leader changed, or this node stopped
 // being leader.
@@ -805,6 +826,11 @@ func (n *Node) Status() Status {
 		Role:    st.RaftState,
 		Commit:  st.Commit,
 		Applied: n.applied.Load(),
+	}
+	// Raft's own view can be a Ready ahead of the loop's: report the time
+	// only for the leader it belongs to.
+	if ns := n.leaderSince.Load(); out.Leader != raft.None && n.sinceLead.Load() == out.Leader {
+		out.LeaderSince = time.Unix(0, ns)
 	}
 	if last, err := n.storage.LastIndex(); err == nil {
 		out.LastIndex = last

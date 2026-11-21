@@ -311,3 +311,46 @@ func TestFailPendingReleasesBlockedPropose(t *testing.T) {
 		t.Fatalf("blocked proposal returned %v, want ErrLeadershipLost", err)
 	}
 }
+
+// LeaderSince is when a node first heard of its current leader: after a
+// failover, the survivors report a time after the old leader was cut off and
+// no later than when they are seen to follow the new one.
+func TestLeaderSinceTimesTheFailover(t *testing.T) {
+	c := newCluster(t, 3)
+	old := c.waitLeader()
+	for id, n := range c.nodes {
+		if st := n.Status(); st.Leader == old && st.LeaderSince.IsZero() {
+			// The loop may be a Ready behind Raft's own status; wait for it.
+			deadline := time.Now().Add(2 * time.Second)
+			for n.Status().LeaderSince.IsZero() && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+			if n.Status().LeaderSince.IsZero() {
+				t.Fatalf("node %d follows %d but reports no LeaderSince", id, old)
+			}
+		}
+	}
+
+	cut := time.Now()
+	c.net.Isolate(old)
+	lead := c.waitLeader(old)
+	for id, n := range c.nodes {
+		if id == old {
+			continue
+		}
+		var st Status
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			st = n.Status()
+			if (st.Leader == lead && !st.LeaderSince.IsZero() && !st.LeaderSince.Before(cut)) || time.Now().After(deadline) {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		seen := time.Now()
+		if st.Leader != lead || st.LeaderSince.Before(cut) || st.LeaderSince.After(seen) {
+			t.Fatalf("node %d: leader %d since %v; want leader %d since a time in [%v, %v]", id, st.Leader, st.LeaderSince, lead, cut, seen)
+		}
+	}
+	c.net.Heal()
+}
