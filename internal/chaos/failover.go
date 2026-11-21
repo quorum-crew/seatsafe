@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -22,167 +21,42 @@ import (
 // an ssh connection per node, and on Docker Desktop that alone is about half
 // a second.
 //
-//   - Raft side: from the moment the fault took effect, as the Docker daemon
-//     of the target's host recorded it (the kill, pause or network
-//     disconnect event; for an iptables partition, the host's clock right
-//     after the rules went in), to the moment the last of the group's other
-//     nodes learned of the new leader (seatsafe_raft_leader_since_seconds,
-//     stamped by each node's Raft loop). Both are read after the fault is
-//     over. Clocks: one machine's on the local cluster; on AWS, the hosts'
-//     NTP-disciplined clocks (see ClockReport for their error bound).
+//   - Raft side: from when the group's other nodes last heard from the old
+//     leader (seatsafe_raft_previous_leader_heard_seconds) to when the last
+//     of them learned of the new one (seatsafe_raft_leader_since_seconds),
+//     both stamped by the nodes themselves and read once, near the end of
+//     the fault. The leader sends a heartbeat every tick (25 ms), so the
+//     start is within a tick of the fault, whatever the fault is. (Docker's
+//     events are no substitute: a network disconnect's event comes when
+//     the disconnect has finished, which on Docker Desktop can be after the
+//     new leader is in place.) Clocks: one machine's on the local cluster;
+//     on AWS, the hosts' NTP-disciplined clocks (see ClockReport).
 //   - Client side: from the load generator's history, the order touching
-//     the group, first sent during the fault, that waited longest: from its
-//     first attempt to the answer of its last, retries with the same
-//     request_id on other routers included. It is leader_recovery_seconds
-//     (first failed attempt to the next answer) seen one hop further out,
-//     taken per order, so that a router that recovers late is not hidden by
-//     one that recovers early. Its resolution is the spacing of the group's
-//     orders before it (ClientFailover.Spacing).
-
-// Event is one fault-starting event of a container: kill, pause, disconnect,
-// or partition.
-type Event struct {
-	At     time.Time
-	Action string
-}
-
-// ParseEvents reads lines of "<unix ns> <action> [...]", as printed by
-// EventsCmd or docker events with --format '{{.TimeNano}} {{.Action}}'.
-func ParseEvents(out string) []Event {
-	var evs []Event
-	for _, line := range strings.Split(out, "\n") {
-		f := strings.Fields(line)
-		if len(f) < 2 {
-			continue
-		}
-		ns, err := strconv.ParseInt(f[0], 10, 64)
-		if err != nil || ns <= 0 {
-			continue
-		}
-		evs = append(evs, Event{At: time.Unix(0, ns), Action: f[1]})
-	}
-	return evs
-}
-
-// PartitionStampFile is where a host records, in unix ns, the moment its
-// iptables partition went in (Remote implementations with host networking).
-const PartitionStampFile = "/tmp/seatsafe-chaos-at"
-
-// dockerTime is a time as docker events --since/--until take it.
-func dockerTime(t time.Time) string {
-	return fmt.Sprintf("%d.%09d", t.Unix(), t.Nanosecond())
-}
-
-// EventsCmd is a shell command that prints, one per line, "<unix ns>
-// <action>" for each kill, pause or disconnect from network of container
-// between since and until. Both must be in the past, or docker events waits
-// for more.
-func EventsCmd(container, network string, since, until time.Time) string {
-	s, u := dockerTime(since), dockerTime(until)
-	q := shellQuote(container)
-	return fmt.Sprintf("docker events --since %s --until %s --filter container=%s --filter event=kill --filter event=pause --format '{{.TimeNano}} {{.Action}}'; "+
-		"id=$(docker inspect -f '{{.Id}}' %s) && docker events --since %s --until %s --filter type=network --filter event=disconnect --filter network=%s "+
-		"--format '{{.TimeNano}} {{.Action}} {{index .Actor.Attributes \"container\"}}' | grep \"$id\"; true",
-		s, u, q, q, s, u, shellQuote(network))
-}
-
-func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
-
-// events returns the fault-starting events of a service between since and
-// until.
-func (c *Cluster) events(ctx context.Context, service string, since, until time.Time) ([]Event, error) {
-	if c.Remote != nil {
-		out, err := c.Remote.Events(ctx, service, since, until)
-		return ParseEvents(out), err
-	}
-	name := c.Container(service)
-	s, u := dockerTime(since), dockerTime(until)
-	out, err := c.Docker.Run(ctx, "events", "--since", s, "--until", u, "--filter", "container="+name,
-		"--filter", "event=kill", "--filter", "event=pause", "--format", "{{.TimeNano}} {{.Action}}")
-	if err != nil {
-		return nil, err
-	}
-	evs := ParseEvents(out)
-	id, err := c.Docker.Run(ctx, "inspect", "-f", "{{.Id}}", name)
-	if err != nil {
-		return evs, err
-	}
-	id = strings.TrimSpace(id)
-	out, err = c.Docker.Run(ctx, "events", "--since", s, "--until", u, "--filter", "type=network", "--filter", "event=disconnect",
-		"--filter", "network="+c.Network(), "--format", `{{.TimeNano}} {{.Action}} {{index .Actor.Attributes "container"}}`)
-	if err != nil {
-		return evs, err
-	}
-	for _, line := range strings.Split(out, "\n") {
-		if id != "" && strings.Contains(line, id) {
-			evs = append(evs, ParseEvents(line)...)
-		}
-	}
-	return evs, nil
-}
-
-// faultActions are the events that start each kind of fault.
-func faultActions(k Kind) []string {
-	switch k {
-	case KillLeader, KillFollower, QuorumLoss, KillRouter, AZOutage:
-		return []string{"kill"}
-	case PauseLeader:
-		return []string{"pause"}
-	case IsolateLeader, IsolateFollower, Partition:
-		return []string{"disconnect", "partition"}
-	}
-	return nil
-}
-
-// FaultAt returns when the fault took effect: the earliest of its events on
-// any of its targets between since and until.
-func (c *Cluster) FaultAt(ctx context.Context, f *Fault, since, until time.Time) (time.Time, error) {
-	actions := faultActions(f.Kind)
-	var first time.Time
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	errs := make([]error, len(f.Targets))
-	for i, svc := range f.Targets {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			evs, err := c.events(ctx, svc, since, until)
-			errs[i] = err
-			mu.Lock()
-			defer mu.Unlock()
-			for _, e := range evs {
-				if slices.Contains(actions, e.Action) && (first.IsZero() || e.At.Before(first)) {
-					first = e.At
-				}
-			}
-		}()
-	}
-	wg.Wait()
-	if first.IsZero() {
-		for _, err := range errs {
-			if err != nil {
-				return first, err
-			}
-		}
-		return first, fmt.Errorf("no %s event for %s between %s and %s", strings.Join(actions, "/"), strings.Join(f.Targets, ","),
-			since.Format(time.RFC3339Nano), until.Format(time.RFC3339Nano))
-	}
-	return first, nil
-}
+//     the group, in flight when the old leader was last heard from or first
+//     sent after that during the fault, that waited longest: from its first
+//     attempt to its answer, retries with the same request_id on other
+//     routers included. It is leader_recovery_seconds (first failed attempt
+//     to the next answer) seen one hop further out, taken per order, so that
+//     a router that recovers late is not hidden by one that recovers early.
+//     Its resolution is the spacing of the group's orders before it
+//     (ClientFailover.Spacing).
 
 // RaftFailover is a group's failover as its nodes recorded it.
 type RaftFailover struct {
-	Leader int       // the leader the nodes outside the fault agree on; 0 if they do not
-	Since  time.Time // when the last of them learned of it
-	D      time.Duration
-	Err    string
+	Leader int // the leader the nodes outside the fault agree on; 0 if they do not
+	// Changed is whether that leader is new since the fault; if not, D is 0.
+	Changed bool
+	Heard   time.Time // when the last of them last heard from the old leader
+	Since   time.Time // when the last of them learned of the new one
+	D       time.Duration
+	Err     string
 }
 
 // raftFailover reads, once, the leader that the group's nodes outside
-// exclude agree on and when the last of them learned of it, and returns the
-// time from at to then. A group whose leader the fault did not touch learned
-// of it before at; its failover is 0.
-func (c *Cluster) raftFailover(ctx context.Context, group int, exclude []string, at time.Time) RaftFailover {
+// exclude agree on, when the last of them learned of it and when the last
+// of them heard from the leader before it. A leader they learned of before
+// notBefore was not replaced by the fault: the failover is 0.
+func (c *Cluster) raftFailover(ctx context.Context, group int, exclude []string, notBefore time.Time) RaftFailover {
 	rf := RaftFailover{D: -1}
 	type read struct {
 		m   map[string]float64
@@ -193,6 +67,10 @@ func (c *Cluster) raftFailover(ctx context.Context, group int, exclude []string,
 		if svc := Service(group, n); !slices.Contains(exclude, svc) {
 			svcs = append(svcs, svc)
 		}
+	}
+	if len(svcs) == 0 {
+		rf.Err = "no node outside the fault"
+		return rf
 	}
 	reads := make([]read, len(svcs))
 	var wg sync.WaitGroup
@@ -205,6 +83,12 @@ func (c *Cluster) raftFailover(ctx context.Context, group int, exclude []string,
 		}()
 	}
 	wg.Wait()
+	unix := func(v float64) time.Time {
+		if v <= 0 {
+			return time.Time{}
+		}
+		return time.Unix(0, int64(v*1e9))
+	}
 	for i, r := range reads {
 		if r.err != nil {
 			rf.Err = fmt.Sprintf("%s: %v", svcs[i], r.err)
@@ -216,21 +100,28 @@ func (c *Cluster) raftFailover(ctx context.Context, group int, exclude []string,
 			return rf
 		}
 		rf.Leader = l
-		since, ok := r.m["seatsafe_raft_leader_since_seconds"]
-		if !ok || since <= 0 {
+		since := unix(r.m["seatsafe_raft_leader_since_seconds"])
+		if since.IsZero() {
 			rf.Err = svcs[i] + " does not report seatsafe_raft_leader_since_seconds"
 			return rf
 		}
-		t := time.Unix(0, int64(since*1e9))
-		if t.After(rf.Since) {
-			rf.Since = t
+		if since.After(rf.Since) {
+			rf.Since = since
+		}
+		if h := unix(r.m["seatsafe_raft_previous_leader_heard_seconds"]); h.After(rf.Heard) {
+			rf.Heard = h
 		}
 	}
-	if len(svcs) == 0 {
-		rf.Err = "no node outside the fault"
+	if rf.Since.Before(notBefore) {
+		rf.D = 0
 		return rf
 	}
-	rf.D = max(rf.Since.Sub(at), 0)
+	rf.Changed = true
+	if rf.Heard.IsZero() || rf.Heard.After(rf.Since) {
+		rf.Err = "no node reports when it last heard from the old leader"
+		return rf
+	}
+	rf.D = rf.Since.Sub(rf.Heard)
 	return rf
 }
 
@@ -293,10 +184,11 @@ func shardOf(m *shardmap.Map, seat string) int {
 	return int(sh)
 }
 
-// MeasureClientFailover finds, among the orders touching a group whose
-// first attempt was in [from, to) (ns in the history's time base), the one
-// that waited longest from its first attempt to its answer (the return of
-// its first OK attempt, or of its last attempt if none was OK).
+// MeasureClientFailover finds, among the orders touching a group that were
+// in flight at from or first sent in [from, to) (ns in the history's time
+// base), the one that waited longest from its first attempt to its answer
+// (the return of its first OK attempt, or of its last attempt if none was
+// OK).
 func MeasureClientFailover(attempts []loadgen.Attempt, touches func(loadgen.Attempt) bool, from, to int64) ClientFailover {
 	cf := ClientFailover{D: -1, Spacing: -1}
 	type order struct {
@@ -321,14 +213,17 @@ func MeasureClientFailover(attempts []loadgen.Attempt, touches func(loadgen.Atte
 	var starts []int64
 	for _, o := range orders {
 		starts = append(starts, o.first)
-		if o.first < from || o.first >= to {
+		end := o.answer
+		if !o.ok {
+			end = o.last
+		}
+		// First sent during the fault, or in flight when it began.
+		if o.first >= to || (o.first < from && end <= from) {
 			continue
 		}
 		cf.Orders++
-		end := o.answer
 		if !o.ok {
 			cf.Unanswered++
-			end = o.last
 		}
 		if d := time.Duration(end - o.first); d > cf.D || (d == cf.D && o.first < cf.Start) {
 			cf.D, cf.Start = d, o.first

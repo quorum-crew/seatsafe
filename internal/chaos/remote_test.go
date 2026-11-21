@@ -17,8 +17,9 @@ import (
 
 // fakeRemote is a remote cluster of three zones with one node of every group
 // in each, and a router in zone a. Node 2 leads every group until it is
-// killed, paused or cut off; then node 3 does, and the other nodes learn of
-// it election (default 120 ms) after the fault.
+// killed, paused or cut off; then node 3 does: the other nodes last heard
+// from node 2 at the fault and learn of node 3 election (default 120 ms)
+// later.
 type fakeRemote struct {
 	mu     sync.Mutex
 	calls  []string
@@ -28,7 +29,6 @@ type fakeRemote struct {
 
 	election     time.Duration
 	metricsDelay time.Duration // while a fault is in place, every /metrics read takes this long
-	events       map[string][]Event
 	faultAt      map[string]time.Time
 	started      time.Time     // when node 2 became leader
 	startIn      time.Duration // the load generators start this long after Load is called
@@ -48,28 +48,15 @@ func (r *fakeRemote) setAs(gone bool, action string, services ...string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.gone == nil {
-		r.gone, r.events, r.faultAt = map[string]bool{}, map[string][]Event{}, map[string]time.Time{}
+		r.gone, r.faultAt = map[string]bool{}, map[string]time.Time{}
 	}
 	now := time.Now()
 	for _, s := range services {
 		r.gone[s] = gone
 		if gone && action != "" {
 			r.faultAt[s] = now
-			r.events[s] = append(r.events[s], Event{now, action})
 		}
 	}
-}
-
-func (r *fakeRemote) Events(_ context.Context, service string, since, until time.Time) (string, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	var out []string
-	for _, e := range r.events[service] {
-		if !e.At.Before(since) && !e.At.After(until) {
-			out = append(out, fmt.Sprintf("%d %s", e.At.UnixNano(), e.Action))
-		}
-	}
-	return strings.Join(out, "\n"), nil
 }
 
 func (r *fakeRemote) Metrics(_ context.Context, service string) (string, error) {
@@ -94,20 +81,31 @@ func (r *fakeRemote) Metrics(_ context.Context, service string) (string, error) 
 	if _, err := fmt.Sscanf(service, "coord-%d", &node); err != nil {
 		fmt.Sscanf(service, "shard%d-node%d", &shard, &node)
 	}
-	leader, since := 2, r.started
+	// The other nodes last heard from the old leader as it went, and from
+	// the one before it (none) long ago.
+	leader, since, heard := 2, r.started, time.Time{}
 	if r.gone[Service(shard, 2)] {
 		election := r.election
 		if election == 0 {
 			election = 120 * time.Millisecond
 		}
-		leader, since = 3, r.faultAt[Service(shard, 2)].Add(election)
+		heard = r.faultAt[Service(shard, 2)]
+		leader, since = 3, heard.Add(election)
 	}
 	isLeader := 0
 	if node == leader {
 		isLeader = 1
 	}
-	return fmt.Sprintf("seatsafe_raft_is_leader %d\nseatsafe_raft_leader_id %d\nseatsafe_raft_applied_index 100\nseatsafe_raft_term 4\nseatsafe_raft_leader_since_seconds %d.%06d\n",
-		isLeader, leader, since.Unix(), since.Nanosecond()/1000), nil
+	return fmt.Sprintf("seatsafe_raft_is_leader %d\nseatsafe_raft_leader_id %d\nseatsafe_raft_applied_index 100\nseatsafe_raft_term 4\n"+
+		"seatsafe_raft_leader_since_seconds %s\nseatsafe_raft_previous_leader_heard_seconds %s\n",
+		isLeader, leader, unixSecs(since), unixSecs(heard)), nil
+}
+
+func unixSecs(t time.Time) string {
+	if t.IsZero() {
+		return "0"
+	}
+	return fmt.Sprintf("%d.%06d", t.Unix(), t.Nanosecond()/1000)
 }
 
 func (r *fakeRemote) Kill(_ context.Context, s []string) error {
@@ -150,7 +148,7 @@ func (r *fakeRemote) Reset(context.Context) error {
 	r.note("reset")
 	r.mu.Lock()
 	r.resets++
-	r.gone, r.started = nil, time.Now()
+	r.gone, r.started = nil, time.Now().Add(-time.Minute)
 	r.mu.Unlock()
 	return nil
 }

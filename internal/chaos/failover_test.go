@@ -89,11 +89,11 @@ func TestGroupOf(t *testing.T) {
 	}
 }
 
-// The Raft-side failover comes from the fault's event and the nodes'
-// leader_since, so it is exact even when every metrics read takes longer
+// The Raft-side failover comes from the nodes' own previous_leader_heard
+// and leader_since, so it is exact even when every metrics read takes longer
 // than the failover itself, which is what made the polled one read 1.0 to
 // 1.3 s for every fault on Docker Desktop.
-func TestFailoverIsTimedFromEvents(t *testing.T) {
+func TestFailoverIsTimedByTheNodes(t *testing.T) {
 	for _, step := range []Step{{KillLeader, TargetShard}, {PauseLeader, TargetCoordinator}, {Partition, TargetShard}, {AZOutage, ""}} {
 		t.Run(string(step.Kind), func(t *testing.T) {
 			r := &fakeRemote{election: 230 * time.Millisecond, metricsDelay: 400 * time.Millisecond}
@@ -118,6 +118,9 @@ func TestFailoverIsTimedFromEvents(t *testing.T) {
 			if d := res.Failover - want; d < -time.Microsecond || d > time.Microsecond {
 				t.Fatalf("failover %v (%s), want %v", res.Failover, res.FailoverErr, want)
 			}
+			if want > 0 && (res.FaultAtUnixNs == 0 || res.LeaderAtUnixNs-res.FaultAtUnixNs < int64(229*time.Millisecond)) {
+				t.Fatalf("old leader heard at %d, new one at %d", res.FaultAtUnixNs, res.LeaderAtUnixNs)
+			}
 			if step.Kind == AZOutage {
 				if len(res.GroupFailover) != len(GroupIDs()) {
 					t.Fatalf("per group: %v", res.GroupFailover)
@@ -129,67 +132,6 @@ func TestFailoverIsTimedFromEvents(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-// The Compose cluster's fault time: the kill or pause event of the
-// container, or the disconnect event of the cluster network that names it.
-func TestComposeFaultAt(t *testing.T) {
-	d := &eventDocker{fakeDocker: fakeDocker{leader: 2}, id: "abc123"}
-	c := &Cluster{Docker: d, Project: "seatsafe"}
-	since, until := time.Unix(100, 0), time.Unix(200, 0)
-	d.events = "150000000001 kill\n150000000002 die\n"
-	at, err := c.FaultAt(context.Background(), &Fault{Kind: KillLeader, Targets: []string{"shard1-node2"}}, since, until)
-	if err != nil || at.UnixNano() != 150000000001 {
-		t.Fatalf("kill at %v, %v", at.UnixNano(), err)
-	}
-	d.events, d.network = "", "160000000005 disconnect other\n160000000009 disconnect abc123\n"
-	at, err = c.FaultAt(context.Background(), &Fault{Kind: Partition, Targets: []string{"shard1-node2"}}, since, until)
-	if err != nil || at.UnixNano() != 160000000009 {
-		t.Fatalf("disconnect at %v, %v", at.UnixNano(), err)
-	}
-	if _, err := c.FaultAt(context.Background(), &Fault{Kind: PauseLeader, Targets: []string{"shard1-node2"}}, since, until); err == nil {
-		t.Fatal("no pause event, but a time")
-	}
-	want := "events --since 100.000000000 --until 200.000000000 --filter container=seatsafe-shard1-node2-1 --filter event=kill --filter event=pause"
-	if !strings.Contains(strings.Join(d.commands(), "\n"), want) {
-		t.Fatalf("commands %q, want one with %q", d.commands(), want)
-	}
-}
-
-type eventDocker struct {
-	fakeDocker
-	id, events, network string
-}
-
-func (d *eventDocker) Run(ctx context.Context, args ...string) (string, error) {
-	out, err := d.fakeDocker.Run(ctx, args...)
-	switch {
-	case args[0] == "inspect":
-		return d.id + "\n", nil
-	case args[0] == "events" && strings.Contains(strings.Join(args, " "), "type=network"):
-		return d.network, nil
-	case args[0] == "events":
-		return d.events, nil
-	}
-	return out, err
-}
-
-func TestEventsCmd(t *testing.T) {
-	cmd := EventsCmd("ss-shard1-node2", "seatsafe-local", time.Unix(5, 250), time.Unix(9, 0))
-	for _, want := range []string{
-		"docker events --since 5.000000250 --until 9.000000000 --filter container='ss-shard1-node2' --filter event=kill --filter event=pause --format '{{.TimeNano}} {{.Action}}'",
-		"id=$(docker inspect -f '{{.Id}}' 'ss-shard1-node2')",
-		"--filter type=network --filter event=disconnect --filter network='seatsafe-local'",
-		`grep "$id"`,
-	} {
-		if !strings.Contains(cmd, want) {
-			t.Fatalf("missing %q in\n%s", want, cmd)
-		}
-	}
-	evs := ParseEvents("12 kill\nnot a line\n13 disconnect d00d\n\n")
-	if len(evs) != 2 || evs[0].Action != "kill" || evs[1].At.UnixNano() != 13 {
-		t.Fatalf("%+v", evs)
 	}
 }
 
@@ -219,7 +161,7 @@ func TestFaultWaitsForTheLoad(t *testing.T) {
 	if d := killed.Sub(asked); d < 800*time.Millisecond {
 		t.Fatalf("killed %v after the load was asked for; the load starts after 600ms and the fault 200ms into it", d)
 	}
-	if res := results[0]; res.InjectAt < 200*time.Millisecond || res.InjectAt > 400*time.Millisecond || res.FaultAtUnixNs != killed.UnixNano() || res.LeaderAtUnixNs == 0 {
+	if res := results[0]; res.InjectAt < 200*time.Millisecond || res.InjectAt > 400*time.Millisecond || (res.FaultAtUnixNs-killed.UnixNano()) > 1000 || (killed.UnixNano()-res.FaultAtUnixNs) > 1000 || res.LeaderAtUnixNs == 0 {
 		t.Fatalf("inject at %v, fault at %d, leader at %d", res.InjectAt, res.FaultAtUnixNs, res.LeaderAtUnixNs)
 	}
 }

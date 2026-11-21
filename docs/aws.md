@@ -143,8 +143,8 @@ bin/clusterctl fetch -name nov21          # copies the results to results/nov21
 
 **Failover** is measured twice, and neither is polled (a poll is a `docker exec` or an ssh connection per node, about 0.5 s on Docker Desktop):
 
-- *Raft side:* from the fault's own event (the `docker events` kill, pause or network disconnect on the target's host; for an `iptables` partition, the host's clock as the rules go in) to when the last of the group's other nodes learned of the new leader (`seatsafe_raft_leader_since_seconds`). Read once, near the end of the fault.
-- *Client side:* from the load generators' history, the longest any order to the group, first sent during the fault, waited from its first attempt to its answer, retries included. Its resolution, the spacing of the group's orders just before, is in `fault.txt`.
+- *Raft side:* from when the group's other nodes last heard from the old leader (`seatsafe_raft_previous_leader_heard_seconds`) to when the last of them learned of the new one (`seatsafe_raft_leader_since_seconds`). The nodes stamp both themselves; the leader sends a heartbeat every 25 ms tick, so the start is within a tick of the fault, whatever the fault. Read once, near the end of the fault.
+- *Client side:* from the load generators' history, the longest any order to the group, in flight when the old leader was last heard from or sent after that during the fault, waited from its first attempt to its answer, retries included. Its resolution, the spacing of the group's orders just before, is in `fault.txt`.
 
 **Partitions cannot lock anyone out.**
 

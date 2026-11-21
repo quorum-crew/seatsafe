@@ -35,11 +35,6 @@ type Remote interface {
 	// Rejoin undoes it. Rejoin must be safe to call when nothing is cut.
 	Partition(ctx context.Context, service string) error
 	Rejoin(ctx context.Context, service string) error
-	// Events returns, one per line as "<unix ns> <action>", what started a
-	// fault on a service between since and until (both past): a kill, a
-	// pause, a network disconnect (EventsCmd), or "partition" for a
-	// partition made without Docker (see PartitionStampFile).
-	Events(ctx context.Context, service string, since, until time.Time) (string, error)
 	// Reset wipes the cluster and starts it again, ready.
 	Reset(ctx context.Context) error
 	// Logs returns the logs of every node, for a failed run.

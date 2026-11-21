@@ -173,13 +173,11 @@ type Result struct {
 	// of metrics reads, then 100 ms), so it is approximate.
 	Failover    time.Duration
 	FailoverErr string `json:",omitempty"`
-	// FaultAtUnixNs is when the fault's event says it took effect, and
-	// LeaderAtUnixNs when the last other node learned of the new leader
-	// (the group's, or the latest of any group's for an az-outage);
-	// ClientStartUnixNs is when the order that waited longest was first
-	// sent. 0 if not known. They let one check the two failovers against
-	// each other: an order held up but sent before the fault event would
-	// mean the event came late.
+	// FaultAtUnixNs is when the group's other nodes last heard from the
+	// old leader, and LeaderAtUnixNs when the last of them learned of the
+	// new one (for an az-outage, the latest of any group whose leader was
+	// in the zone); ClientStartUnixNs is when the order that waited
+	// longest was first sent. 0 if not known.
 	FaultAtUnixNs     int64 `json:",omitempty"`
 	LeaderAtUnixNs    int64 `json:",omitempty"`
 	ClientStartUnixNs int64 `json:",omitempty"`
@@ -551,43 +549,34 @@ func runOnce(ctx context.Context, c *Cluster, in *Injector, rnd *rand.Rand, cfg 
 			faultGroup = group
 		}
 		// Read near the end of the fault, and inside it so that it does not
-		// last longer: the event that started it, and when the rest of each
-		// group learned of its leader.
+		// last longer: when each group's other nodes last heard from their
+		// old leader and learned of the new one. A leader learned of before
+		// the injection began is not new.
 		sleep(ctx, holdFor-min(2*time.Second, holdFor/2))
 		if err == nil && ((inGroup && r.Kind.RemovesLeader()) || r.Kind == AZOutage) {
 			mctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-			at, ferr := c.FaultAt(mctx, f, injecting.Add(-time.Second), injected.Add(time.Second))
-			if ferr == nil {
-				r.FaultAtUnixNs = at.UnixNano()
+			notBefore := injecting.Add(-2 * time.Second)
+			groups := []int{group}
+			if r.Kind == AZOutage {
+				groups, r.GroupFailover = GroupIDs(), map[int]time.Duration{}
 			}
-			switch {
-			case ferr != nil:
-				r.FailoverErr = "fault time: " + ferr.Error()
-			case r.Kind == AZOutage:
-				r.GroupFailover = map[int]time.Duration{}
-				for _, g := range GroupIDs() {
-					rf := c.raftFailover(mctx, g, f.Targets, at)
+			longest, unmeasured := time.Duration(-1), false
+			for _, g := range groups {
+				rf := c.raftFailover(mctx, g, f.Targets, notBefore)
+				if r.Kind == AZOutage {
 					r.GroupFailover[g] = rf.D
-					if rf.D >= 0 {
-						r.LeaderAtUnixNs = max(r.LeaderAtUnixNs, rf.Since.UnixNano())
-					}
-					if rf.Err != "" && r.FailoverErr == "" {
-						r.FailoverErr = GroupName(g) + ": " + rf.Err
-					}
 				}
-				for _, d := range r.GroupFailover {
-					if d < 0 {
-						r.Failover = -1
-						break
-					}
-					r.Failover = max(r.Failover, d)
+				if rf.Err != "" && r.FailoverErr == "" {
+					r.FailoverErr = GroupName(g) + ": " + rf.Err
 				}
-			default:
-				rf := c.raftFailover(mctx, group, f.Targets, at)
-				r.Failover, r.FailoverErr = rf.D, rf.Err
-				if rf.D >= 0 {
-					r.LeaderAtUnixNs = rf.Since.UnixNano()
+				longest, unmeasured = max(longest, rf.D), unmeasured || rf.D < 0
+				if rf.Changed && rf.D >= 0 {
+					r.FaultAtUnixNs = max(r.FaultAtUnixNs, rf.Heard.UnixNano())
+					r.LeaderAtUnixNs = max(r.LeaderAtUnixNs, rf.Since.UnixNano())
 				}
+			}
+			if r.Failover = longest; unmeasured {
+				r.Failover = -1
 			}
 			cancel()
 		}
@@ -649,9 +638,13 @@ func runOnce(ctx context.Context, c *Cluster, in *Injector, rnd *rand.Rand, cfg 
 		if shardMap == "" {
 			shardMap = filepath.Join(cfg.DeployDir, "shardmap.json")
 		}
-		// From when the fault was being injected: the first call it caught
-		// may have been sent then.
-		cfs, err := clientFailovers(dir, shardMap, groups, injectFrom, outage[1])
+		// From when the old leader was last heard from, if a group's
+		// leader changed; else from when the fault was being injected.
+		from := injectFrom
+		if r.FaultAtUnixNs != 0 {
+			from = time.Unix(0, r.FaultAtUnixNs)
+		}
+		cfs, err := clientFailovers(dir, shardMap, groups, from, outage[1])
 		if err != nil {
 			cfg.Logf("run %d: client-side failover: %v", i, err)
 		}
@@ -920,13 +913,14 @@ func writeFaultLog(dir string, r Result, bad []ShardHealth) {
 	if r.InjectErr != "" {
 		fmt.Fprintf(&b, "inject error: %s\n", r.InjectErr)
 	}
-	fmt.Fprintf(&b, "failover (Raft: fault event to the last other node learning of the new leader): %ss\n", secs3(r.Failover))
+	fmt.Fprintf(&b, "failover (Raft: the old leader last heard from, to the last other node learning of the new one): %ss\n", secs3(r.Failover))
 	if r.FailoverErr != "" {
 		fmt.Fprintf(&b, "failover not measured: %s\n", r.FailoverErr)
 	}
 	fmt.Fprintf(&b, "failover (client: the longest an order of the group sent during the fault waited, first attempt to answer): %ss, orders to the group at most %s ms apart before it\n", secs3(r.ClientFailover), millis(r.ClientSpacing))
 	if r.FaultAtUnixNs != 0 && r.ClientStartUnixNs != 0 {
-		fmt.Fprintf(&b, "the order that waited longest was first sent %+d ms from the fault event (negative: before it)\n",
+		fmt.Fprintf(&b, "the old leader was last heard from at %s; the order that waited longest was first sent %+d ms from then\n",
+			time.Unix(0, r.FaultAtUnixNs).UTC().Format("15:04:05.000"),
 			(r.ClientStartUnixNs-r.FaultAtUnixNs)/int64(time.Millisecond))
 	}
 	fmt.Fprintf(&b, "recovery: %ss (-1 = not measured)\n", secs(r.Recovery))

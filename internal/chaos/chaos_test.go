@@ -171,15 +171,18 @@ func TestRaftFailoverLeader(t *testing.T) {
 	r := &fakeRemote{}
 	c := &Cluster{Remote: r}
 	ctx := context.Background()
-	if rf := c.raftFailover(ctx, 1, nil, time.Now()); rf.Leader != 2 || rf.D != 0 || rf.Err != "" {
+	// A leader learned of long before the fault: not replaced, failover 0.
+	if rf := c.raftFailover(ctx, 1, nil, time.Now()); rf.Leader != 2 || rf.D != 0 || rf.Changed || rf.Err != "" {
 		t.Fatalf("no faults: %+v", rf)
 	}
 	// Node 2 is the faulted one, and the others still name it: no failover yet.
 	if rf := c.raftFailover(ctx, 1, []string{"shard1-node2"}, time.Now()); rf.Leader != 0 || rf.D != -1 || rf.Err == "" {
 		t.Fatalf("faulted leader counted as the new one: %+v", rf)
 	}
+	before := time.Now()
 	_ = r.Kill(ctx, []string{"shard1-node2"})
-	if rf := c.raftFailover(ctx, 1, []string{"shard1-node2"}, r.faultAt["shard1-node2"]); rf.Leader != 3 || (rf.D-120*time.Millisecond).Abs() > time.Microsecond {
+	rf := c.raftFailover(ctx, 1, []string{"shard1-node2"}, before)
+	if rf.Leader != 3 || !rf.Changed || (rf.D-120*time.Millisecond).Abs() > time.Microsecond || (rf.Heard.Sub(r.faultAt["shard1-node2"])).Abs() > time.Microsecond {
 		t.Fatalf("after failover: %+v", rf)
 	}
 	d := &fakeDocker{leader: 2}

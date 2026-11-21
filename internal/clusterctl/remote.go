@@ -80,26 +80,6 @@ func (r *Remote) Metrics(ctx context.Context, service string) (string, error) {
 	return r.C.Exec.Run(ctx, h, "docker exec "+r.C.Container(h)+" "+metricsCmd)
 }
 
-// Events returns the docker events that started a fault on the service
-// between since and until, and with host networking the time its last
-// iptables partition went in, if that is between them.
-func (r *Remote) Events(ctx context.Context, service string, since, until time.Time) (string, error) {
-	h, err := r.host(service)
-	if err != nil {
-		return "", err
-	}
-	network := r.C.Inv.Network
-	if r.hostNetwork() {
-		network = "host"
-	}
-	cmd := chaos.EventsCmd(r.C.Container(h), network, since, until)
-	if r.hostNetwork() {
-		cmd += fmt.Sprintf("; t=$(cat %s 2>/dev/null) && [ \"$t\" -ge %d ] && [ \"$t\" -le %d ] && echo \"$t partition\"; true",
-			chaos.PartitionStampFile, since.UnixNano(), until.UnixNano())
-	}
-	return r.C.Exec.Run(ctx, h, cmd)
-}
-
 func (r *Remote) Kill(ctx context.Context, services []string) error {
 	return r.on(ctx, services, func(h inventory.Host) string { return "docker kill -s KILL " + r.C.Container(h) })
 }
@@ -148,9 +128,7 @@ func partitionCmd(peers []string, limit time.Duration, token string) string {
 	fmt.Fprintf(&b, "sudo iptables -N %s 2>/dev/null || sudo iptables -F %s; ", chain, chain)
 	fmt.Fprintf(&b, "for ip in %s; do sudo iptables -A %s -s $ip -j DROP && sudo iptables -A %s -d $ip -j DROP || exit 1; done; ", strings.Join(peers, " "), chain, chain)
 	fmt.Fprintf(&b, "sudo iptables -C INPUT -j %s 2>/dev/null || sudo iptables -I INPUT 1 -j %s; ", chain, chain)
-	fmt.Fprintf(&b, "sudo iptables -C OUTPUT -j %s 2>/dev/null || sudo iptables -I OUTPUT 1 -j %s && ", chain, chain)
-	// The moment the partition is complete, for the failover's start.
-	fmt.Fprintf(&b, "date +%%s%%N > %s", chaos.PartitionStampFile)
+	fmt.Fprintf(&b, "sudo iptables -C OUTPUT -j %s 2>/dev/null || sudo iptables -I OUTPUT 1 -j %s", chain, chain)
 	return b.String()
 }
 
