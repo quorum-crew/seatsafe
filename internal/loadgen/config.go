@@ -34,10 +34,15 @@ const FlashEvent = "evt-flash"
 
 // Config is one load generator run.
 type Config struct {
-	Target   string `json:"target"`
-	Conns    int    `json:"conns"`
-	ShardMap string `json:"shardmap"`
-	SeedDir  string `json:"seed_dir"`
+	Target string `json:"target"`
+	// Routers, if set, replaces Target: the addresses of several routers.
+	// A worker starts on router number WorkerID (modulo their number) and
+	// moves to the next one whenever a call fails with UNAVAILABLE (a
+	// connection error included) or times out; see Routers.
+	Routers  []string `json:"routers,omitempty"`
+	Conns    int      `json:"conns"`
+	ShardMap string   `json:"shardmap"`
+	SeedDir  string   `json:"seed_dir"`
 
 	Mode     string `json:"mode"`
 	Workload string `json:"workload"`
@@ -111,6 +116,14 @@ func Defaults() Config {
 		Audit:   true,
 		Workers: 1,
 	}
+}
+
+// targets are the routers to call: Routers, or Target.
+func (c Config) targets() []string {
+	if len(c.Routers) > 0 {
+		return c.Routers
+	}
+	return []string{c.Target}
 }
 
 // workers is the number of workers, at least 1.

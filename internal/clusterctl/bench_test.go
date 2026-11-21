@@ -120,22 +120,23 @@ func TestLoadCommands(t *testing.T) {
 	}
 	img := "123456789012.dkr.ecr.us-west-2.amazonaws.com/seatsafe:latest"
 	run := "--network host -v /opt/seatsafe:/opt/seatsafe:ro -v " + results + ":/out --ulimit nofile=65536:65536 " + img + " loadgen "
-	if want := "docker run --rm " + run + "snapshot -phase baseline -target 10.0.1.30:7000 -workload flash -out /out/baseline.jsonl -shardmap /opt/seatsafe/shardmap.json -seed-dir /opt/seatsafe/seed"; one[1] != want {
+	if want := "docker run --rm " + run + "snapshot -phase baseline -router 10.0.1.30:7000,10.0.2.30:7000 -workload flash -out /out/baseline.jsonl -shardmap /opt/seatsafe/shardmap.json -seed-dir /opt/seatsafe/seed"; one[1] != want {
 		t.Fatalf("baseline:\n%s\nwant:\n%s", one[1], want)
 	}
 	if !strings.HasPrefix(one[2], "fetch "+results+"/baseline.jsonl -> ") || one[3] != "date +%s" {
 		t.Fatalf("%q", one[2:4])
 	}
+	// Every worker gets every router; -worker-id says which one it starts on.
 	worker := func(i int, target string) string {
 		return "docker rm -f seatsafe-loadgen >/dev/null 2>&1; docker run --rm --name seatsafe-loadgen " + run +
-			"-label chaos-0003 -mode open -workload flash -warmup 2s -duration 30s -seed 9 -cross-shard-frac 0.2 -rate 150 -target " + target +
+			"-label chaos-0003 -mode open -workload flash -warmup 2s -duration 30s -seed 9 -cross-shard-frac 0.2 -rate 150 -router " + target +
 			" -out /out/w" + string(rune('0'+i)) + " -history -quiet -shardmap /opt/seatsafe/shardmap.json -seed-dir /opt/seatsafe/seed -worker-id " + string(rune('0'+i)) + " -workers 2 -start-at 1800000020.000"
 	}
-	if one[4] != worker(0, "10.0.1.30:7000") {
-		t.Fatalf("worker 0:\n%s\nwant:\n%s", one[4], worker(0, "10.0.1.30:7000"))
+	if one[4] != worker(0, "10.0.1.30:7000,10.0.2.30:7000") {
+		t.Fatalf("worker 0:\n%s\nwant:\n%s", one[4], worker(0, "10.0.1.30:7000,10.0.2.30:7000"))
 	}
 	results2 := strings.TrimPrefix(two[0], "mkdir -p ")
-	if got, want := two[1], strings.ReplaceAll(worker(1, "10.0.2.30:7000"), results, results2); got != want {
+	if got, want := two[1], strings.ReplaceAll(worker(1, "10.0.1.30:7000,10.0.2.30:7000"), results, results2); got != want {
 		t.Fatalf("worker 1:\n%s\nwant:\n%s", got, want)
 	}
 	if !strings.HasPrefix(one[5], "fetch "+results+"/w0 -> ") || !strings.Contains(one[6], "snapshot -phase final") ||
@@ -157,7 +158,7 @@ func TestLoadCommands(t *testing.T) {
 		t.Fatal(err)
 	}
 	cmds := strings.Join(f.On("loadgen-1"), "\n")
-	if len(f.On("loadgen-2")) != 0 || strings.Contains(cmds, "-workers") || strings.Contains(cmds, "snapshot") || !strings.Contains(cmds, "-mode ramp -workload fresh -rate-start 500 -target 10.0.1.30:7000 -out /out/w0") {
+	if len(f.On("loadgen-2")) != 0 || strings.Contains(cmds, "-workers") || strings.Contains(cmds, "snapshot") || !strings.Contains(cmds, "-mode ramp -workload fresh -rate-start 500 -router 10.0.1.30:7000,10.0.2.30:7000 -out /out/w0") {
 		t.Fatalf("ramp:\n%s", cmds)
 	}
 
@@ -169,7 +170,7 @@ func TestLoadCommands(t *testing.T) {
 	if _, err := c.Load(context.Background(), t.TempDir(), []string{"-mode", "closed", "-workload", "flash", "-users", "10000"}); err != nil {
 		t.Fatal(err)
 	}
-	for host, want := range map[string]string{"loadgen-1": "-users 3334 -target 10.0.1.30:7000", "loadgen-2": "-users 3333 -target 10.0.2.30:7000", "loadgen-3": "-users 3333 -target 10.0.1.30:7000"} {
+	for host, want := range map[string]string{"loadgen-1": "-users 3334 -router 10.0.1.30:7000,10.0.2.30:7000 -out /out/w0", "loadgen-2": "-users 3333 -router 10.0.1.30:7000,10.0.2.30:7000 -out /out/w1", "loadgen-3": "-users 3333 -router 10.0.1.30:7000,10.0.2.30:7000 -out /out/w2"} {
 		if !strings.Contains(strings.Join(f.On(host), "\n"), want) {
 			t.Fatalf("%s: no %q in\n%s", host, want, strings.Join(f.On(host), "\n"))
 		}

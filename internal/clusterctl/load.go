@@ -111,7 +111,7 @@ func (c *Ctl) load(ctx context.Context, dir string, args []string) (*loadgen.Sum
 	if len(hosts) == 0 || len(routers) == 0 {
 		return nil, fmt.Errorf("the inventory needs at least one loadgen and one router host")
 	}
-	rest, got := splitArgs(args, map[string]bool{"-target": true, "-shardmap": true, "-seed-dir": true, "-out": true, "-audit": true,
+	rest, got := splitArgs(args, map[string]bool{"-target": true, "-router": true, "-shardmap": true, "-seed-dir": true, "-out": true, "-audit": true,
 		"-worker-id": true, "-workers": true, "-start-at": true, "-rate": true, "-users": true, "-history": true, "-quiet": true},
 		"-mode", "-workload", "-rate", "-users", "-label")
 	if got["-mode"] == loadgen.ModeRamp {
@@ -159,11 +159,17 @@ func (c *Ctl) load(ctx context.Context, dir string, args []string) (*loadgen.Sum
 	}()
 
 	common := []string{"-shardmap", inShardMap, "-seed-dir", inSeedDir}
-	target := func(i int) string { return routers[i%len(routers)].Addr() }
+	// Every worker is given every router: worker i starts on router i and
+	// moves on to the next when one fails (loadgen -router).
+	var addrs []string
+	for _, r := range routers {
+		addrs = append(addrs, r.Addr())
+	}
+	all := strings.Join(addrs, ",")
 	snapshot := func(phase string) (string, error) {
 		h := hosts[0]
 		file := phase + ".jsonl"
-		args := append([]string{"snapshot", "-phase", phase, "-target", target(0), "-workload", workload, "-out", "/out/" + file}, common...)
+		args := append([]string{"snapshot", "-phase", phase, "-router", all, "-workload", workload, "-out", "/out/" + file}, common...)
 		if _, err := c.Exec.Run(ctx, h, c.loadgenRun(h, results(h), "", args)); err != nil {
 			return "", fmt.Errorf("%s snapshot: %w", phase, err)
 		}
@@ -192,7 +198,7 @@ func (c *Ctl) load(ctx context.Context, dir string, args []string) (*loadgen.Sum
 		a := append([]string{}, rest...)
 		a = append(a, share("-rate", i)...)
 		a = append(a, share("-users", i)...)
-		a = append(a, "-target", target(i), "-out", fmt.Sprintf("/out/w%d", i), "-history", "-quiet")
+		a = append(a, "-router", all, "-out", fmt.Sprintf("/out/w%d", i), "-history", "-quiet")
 		a = append(a, common...)
 		if n > 1 {
 			a = append(a, "-worker-id", strconv.Itoa(i), "-workers", strconv.Itoa(n), "-start-at", strconv.FormatFloat(startAt, 'f', 3, 64))

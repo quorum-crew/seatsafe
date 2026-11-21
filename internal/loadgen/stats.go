@@ -182,6 +182,9 @@ type Summary struct {
 	Audit           *Audit  `json:"audit,omitempty"`
 	HistoryAttempts int64   `json:"history_attempts,omitempty"`
 	Browses         int64   `json:"browses,omitempty"` // answered ListAvailableSeats calls during the load
+	// RouterMoves is how many times calls moved on to the next router
+	// (Config.Routers); summed over the workers of a merged run.
+	RouterMoves int64 `json:"router_moves,omitempty"`
 	// StartedUnixNs is the wall clock, in unix nanoseconds, of the time every
 	// time in history.jsonl, histograms.json and timeseries.hdr.jsonl is
 	// measured from. "loadgen merge" uses it to put workers on one time base.

@@ -45,7 +45,8 @@ func main() {
 	}
 	c := loadgen.Defaults()
 	flag.StringVar(&c.Target, "target", c.Target, "BookingService address")
-	flag.IntVar(&c.Conns, "conns", c.Conns, "gRPC connections, used round-robin")
+	routers := flag.String("router", "", "comma-separated BookingService addresses of several routers, instead of -target: the worker starts on router number -worker-id (modulo their number) and moves to the next on UNAVAILABLE, a connection error or a call timeout, retrying with the same request_id")
+	flag.IntVar(&c.Conns, "conns", c.Conns, "gRPC connections, used round-robin (per router)")
 	flag.StringVar(&c.ShardMap, "shardmap", c.ShardMap, "shard map file")
 	flag.StringVar(&c.SeedDir, "seed-dir", c.SeedDir, "directory of the seed files")
 	flag.StringVar(&c.Mode, "mode", c.Mode, "open, closed or ramp")
@@ -79,6 +80,7 @@ func main() {
 	flag.BoolVar(&c.Quiet, "quiet", false, "no live lines")
 	table := flag.Bool("table", false, "print a markdown table of the summary.json files given as arguments, and exit")
 	flag.Parse()
+	c.Routers = loadgen.ParseRouters(*routers)
 
 	if *table {
 		if err := printTable(flag.Args()); err != nil {
@@ -118,6 +120,7 @@ func snapshot(args []string) int {
 	phase := fs.String("phase", "", "baseline (before the workers start) or final (after they finished)")
 	out := fs.String("out", "", "file to write, one line per section")
 	fs.StringVar(&c.Target, "target", c.Target, "BookingService address")
+	routers := fs.String("router", "", "comma-separated addresses of several routers, instead of -target; moves to the next on UNAVAILABLE or a timeout")
 	fs.IntVar(&c.Conns, "conns", c.Conns, "gRPC connections, used round-robin")
 	fs.StringVar(&c.ShardMap, "shardmap", c.ShardMap, "shard map file")
 	fs.StringVar(&c.SeedDir, "seed-dir", c.SeedDir, "directory of the seed files")
@@ -129,6 +132,7 @@ func snapshot(args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return 1
 	}
+	c.Routers = loadgen.ParseRouters(*routers)
 	if *out == "" || fs.NArg() != 0 {
 		fs.Usage()
 		return 1

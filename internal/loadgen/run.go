@@ -347,13 +347,14 @@ func Run(ctx context.Context, cfg Config, u *Universe, env Env) (*Summary, error
 	if err := os.MkdirAll(cfg.Out, 0o755); err != nil {
 		return nil, err
 	}
+	var routers *Routers
 	if env.Book == nil {
-		pool, err := Dial(cfg.Target, cfg.Conns, cfg.DialOptions...)
-		if err != nil {
+		var err error
+		if routers, err = DialRouters(cfg.targets(), cfg.WorkerID, cfg.Conns, cfg.DialOptions...); err != nil {
 			return nil, err
 		}
-		defer pool.Close()
-		env = Env{Book: pool.Book, List: pool.List}
+		defer routers.Close()
+		env = Env{Book: routers.Book, List: routers.List}
 	}
 
 	probe, err := NewWorkload(Config{Workload: cfg.Workload, OrderSizes: cfg.OrderSizes, Seed: cfg.Seed, ZipfS: cfg.ZipfS, CrossShardFrac: 0}, u, nil)
@@ -427,6 +428,9 @@ func Run(ctx context.Context, cfg Config, u *Universe, env Env) (*Summary, error
 	}
 	stopBrowsing()
 	sum.Browses = <-browsed
+	if routers != nil {
+		sum.RouterMoves = routers.Moves()
+	}
 	sum.Results = rec.Results()
 	hists, err := rec.Histograms(begin)
 	if err != nil {
@@ -504,6 +508,9 @@ func PrintSummary(sum *Summary) string {
 	fmt.Fprintf(&b, "\n%s %s, %.0fs window\n", sum.Config.Mode, sum.Config.Workload, r.DurationSec)
 	fmt.Fprintf(&b, "  attempted %.0f/s, achieved %.0f/s, confirmed %.0f orders/s, %.0f seats/s\n", r.AttemptedRate, r.AchievedRate, r.ConfirmedRate, r.ConfirmedSeats)
 	fmt.Fprintf(&b, "  retries %d, replayed %d, dropped by loadgen %d\n", r.Retries, r.Replayed, r.Dropped)
+	if sum.RouterMoves > 0 {
+		fmt.Fprintf(&b, "  moved on to the next router %d times\n", sum.RouterMoves)
+	}
 	if sum.SeatsExhausted {
 		fmt.Fprintf(&b, "  ran out of fresh seats\n")
 	}

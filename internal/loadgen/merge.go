@@ -30,12 +30,12 @@ func Snapshot(ctx context.Context, cfg Config, u *Universe, env Env, phase, path
 		return err
 	}
 	if env.List == nil {
-		pool, err := Dial(cfg.Target, cfg.Conns, cfg.DialOptions...)
+		routers, err := DialRouters(cfg.targets(), 0, cfg.Conns, cfg.DialOptions...)
 		if err != nil {
 			return err
 		}
-		defer pool.Close()
-		env.List = pool.List
+		defer routers.Close()
+		env.List = routers.List
 	}
 	lists := &listRecorder{}
 	if _, err := Availability(ctx, lists.wrap(env.List), probe.Touchable()); err != nil {
@@ -364,6 +364,7 @@ func Merge(in MergeInput) (*Summary, error) {
 		cfg.Users += w.sum.Config.Users
 		cfg.BrowseRate += w.sum.Config.BrowseRate
 		sum.Browses += w.sum.Browses
+		sum.RouterMoves += w.sum.RouterMoves
 		sum.SeatsExhausted = sum.SeatsExhausted || w.sum.SeatsExhausted
 		sum.MergedFrom = append(sum.MergedFrom, w.dir)
 	}
