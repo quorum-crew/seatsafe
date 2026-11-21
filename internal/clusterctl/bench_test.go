@@ -279,7 +279,7 @@ func TestBenchTable(t *testing.T) {
 		"| off | 3 | 2/3 pass | 3/3 pass | 1002 ± 1 | 12.0 ± 2.0 |",
 		"| on | 2 | 2/2 pass | 2/2 pass | 1002 ± 1 | 6.00 ± 0.71 |",
 		"| off | 3 | FAIL | FAIL | PASS | out/off |",
-		"- off, run 1: shard 1 0.40 s",
+		"- off, run 1: shard 1 0.400 s",
 		"- off, run 3: FAIL: correctness audit failed",
 	} {
 		if !strings.Contains(table, want) {

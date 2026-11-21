@@ -71,6 +71,7 @@ func (c *Ctl) Campaign(ctx context.Context, o CampaignOptions) ([]chaos.Result, 
 		InjectAfter: [2]time.Duration{5 * time.Second, 15 * time.Second}, FaultFor: [2]time.Duration{5 * time.Second, 15 * time.Second},
 		HealTimeout: 2 * time.Minute, Workload: "flash", Rate: o.Rate, Duration: max(o.Duration, 35*time.Second),
 		CrossShardFrac: 0.2, BrowseRate: 5, Linearizable: true, CheckTimeout: o.CheckTimeout, WidenFor: ReadWiden,
+		ShardMap:  filepath.Join(c.Dir, "shardmap.json"),
 		HoldDrain: chaos.DefaultHoldDrain, Resume: true, Out: o.Out, Title: title, StopOnFail: o.StopOnFail, Logf: c.Logf,
 	})
 }

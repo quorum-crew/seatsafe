@@ -17,13 +17,20 @@ import (
 
 // fakeRemote is a remote cluster of three zones with one node of every group
 // in each, and a router in zone a. Node 2 leads every group until it is
-// killed, paused or cut off; then node 3 does.
+// killed, paused or cut off; then node 3 does, and the other nodes learn of
+// it election (default 120 ms) after the fault.
 type fakeRemote struct {
 	mu     sync.Mutex
 	calls  []string
 	gone   map[string]bool // services killed, paused or partitioned
 	load   func(dir string, args []string) (string, error)
 	resets int
+
+	election     time.Duration
+	metricsDelay time.Duration // while a fault is in place, every /metrics read takes this long
+	events       map[string][]Event
+	faultAt      map[string]time.Time
+	started      time.Time // when node 2 became leader
 }
 
 func (r *fakeRemote) note(format string, args ...any) {
@@ -32,20 +39,53 @@ func (r *fakeRemote) note(format string, args ...any) {
 	r.calls = append(r.calls, fmt.Sprintf(format, args...))
 }
 
-func (r *fakeRemote) set(gone bool, services ...string) {
+func (r *fakeRemote) set(gone bool, services ...string) { r.setAs(gone, "", services...) }
+
+// setAs marks the services gone or back; action, if given, is the event the
+// fault leaves on their hosts.
+func (r *fakeRemote) setAs(gone bool, action string, services ...string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.gone == nil {
-		r.gone = map[string]bool{}
+		r.gone, r.events, r.faultAt = map[string]bool{}, map[string][]Event{}, map[string]time.Time{}
 	}
+	now := time.Now()
 	for _, s := range services {
 		r.gone[s] = gone
+		if gone && action != "" {
+			r.faultAt[s] = now
+			r.events[s] = append(r.events[s], Event{now, action})
+		}
 	}
+}
+
+func (r *fakeRemote) Events(_ context.Context, service string, since, until time.Time) (string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []string
+	for _, e := range r.events[service] {
+		if !e.At.Before(since) && !e.At.After(until) {
+			out = append(out, fmt.Sprintf("%d %s", e.At.UnixNano(), e.Action))
+		}
+	}
+	return strings.Join(out, "\n"), nil
 }
 
 func (r *fakeRemote) Metrics(_ context.Context, service string) (string, error) {
 	r.mu.Lock()
+	faulted := false
+	for _, g := range r.gone {
+		faulted = faulted || g
+	}
+	r.mu.Unlock()
+	if faulted {
+		time.Sleep(r.metricsDelay)
+	}
+	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.started.IsZero() {
+		r.started = time.Now().Add(-time.Minute)
+	}
 	if r.gone[service] {
 		return "", fmt.Errorf("%s does not answer", service)
 	}
@@ -53,20 +93,25 @@ func (r *fakeRemote) Metrics(_ context.Context, service string) (string, error) 
 	if _, err := fmt.Sscanf(service, "coord-%d", &node); err != nil {
 		fmt.Sscanf(service, "shard%d-node%d", &shard, &node)
 	}
-	leader := 2
+	leader, since := 2, r.started
 	if r.gone[Service(shard, 2)] {
-		leader = 3
+		election := r.election
+		if election == 0 {
+			election = 120 * time.Millisecond
+		}
+		leader, since = 3, r.faultAt[Service(shard, 2)].Add(election)
 	}
 	isLeader := 0
 	if node == leader {
 		isLeader = 1
 	}
-	return fmt.Sprintf("seatsafe_raft_is_leader %d\nseatsafe_raft_leader_id %d\nseatsafe_raft_applied_index 100\nseatsafe_raft_term 4\n", isLeader, leader), nil
+	return fmt.Sprintf("seatsafe_raft_is_leader %d\nseatsafe_raft_leader_id %d\nseatsafe_raft_applied_index 100\nseatsafe_raft_term 4\nseatsafe_raft_leader_since_seconds %d.%06d\n",
+		isLeader, leader, since.Unix(), since.Nanosecond()/1000), nil
 }
 
 func (r *fakeRemote) Kill(_ context.Context, s []string) error {
 	r.note("kill %s", strings.Join(s, ","))
-	r.set(true, s...)
+	r.setAs(true, "kill", s...)
 	return nil
 }
 
@@ -78,7 +123,7 @@ func (r *fakeRemote) Start(_ context.Context, s []string) error {
 
 func (r *fakeRemote) Pause(_ context.Context, s string) error {
 	r.note("pause %s", s)
-	r.set(true, s)
+	r.setAs(true, "pause", s)
 	return nil
 }
 
@@ -90,7 +135,7 @@ func (r *fakeRemote) Unpause(_ context.Context, s string) error {
 
 func (r *fakeRemote) Partition(_ context.Context, s string) error {
 	r.note("partition %s", s)
-	r.set(true, s)
+	r.setAs(true, "partition", s)
 	return nil
 }
 
@@ -104,7 +149,7 @@ func (r *fakeRemote) Reset(context.Context) error {
 	r.note("reset")
 	r.mu.Lock()
 	r.resets++
-	r.gone = nil
+	r.gone, r.started = nil, time.Now()
 	r.mu.Unlock()
 	return nil
 }

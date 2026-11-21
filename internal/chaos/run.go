@@ -12,7 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
+
 	"time"
 
 	"github.com/quorum-crew/seatsafe/internal/linearize"
@@ -47,8 +47,11 @@ type Config struct {
 	HealTimeout time.Duration    // time allowed for every group to recover after the load
 
 	// Load generator, run as a container on the cluster network.
-	Image          string // e.g. seatsafe:dev
-	DeployDir      string // host path holding shardmap.json and seed/
+	Image     string // e.g. seatsafe:dev
+	DeployDir string // host path holding shardmap.json and seed/
+	// ShardMap is the shard map the load runs with, to tell which group
+	// each call of the history touches; "" means DeployDir/shardmap.json.
+	ShardMap       string
 	Workload       string
 	Rate           float64
 	Duration       time.Duration
@@ -151,23 +154,41 @@ type Result struct {
 	StaleSeats   []string
 	// Failover is the time from the fault until the rest of the group
 	// agreed on a new leader, for faults that take the leader away; -1 if
-	// not measured. Recovery is the time from healing until every replica
-	// was back, agreed on the leader and had applied everything committed
-	// when the fault was healed; -1 if not measured. Both are sampled about
-	// every 100-300 ms (one docker exec per node), so they are approximate.
-	Failover time.Duration
-	Recovery time.Duration
+	// not measured. It is the Raft side: from the fault's own event (see
+	// FaultAt) to when the last of the other nodes learned of the new
+	// leader (seatsafe_raft_leader_since_seconds), both read after the
+	// fault, so it is not limited by how fast the cluster can be polled.
+	// FailoverErr says why it was not measured.
+	//
+	// ClientFailover is the client side: in the load generator's history,
+	// from the first call to the group that the failover held up to the
+	// next answer (see MeasureClientFailover); -1, or 0 in results
+	// recorded before it existed, if not measured.
+	// ClientSpacing is its resolution, the longest gap between calls to
+	// the group just before.
+	//
+	// Recovery is the time from healing until every replica was back,
+	// agreed on the leader and had applied everything committed when the
+	// fault was healed; -1 if not measured. It is still sampled (a round
+	// of metrics reads, then 100 ms), so it is approximate.
+	Failover       time.Duration
+	FailoverErr    string `json:",omitempty"`
+	ClientFailover time.Duration
+	ClientSpacing  time.Duration
+	Recovery       time.Duration
 	// For an az-outage. Zone is the zone taken down. GroupFailover is, for
 	// every Raft group, the time from the outage until its remaining nodes
-	// agreed on a leader among themselves (close to 0 for a group whose
-	// leader was not in the zone; -1 if they never did while the zone was
-	// down); Failover is the longest of them. Availability is the fraction
-	// of the orders first sent during the outage that were answered, of
-	// OutageOrders such orders; -1 if unknown.
-	Zone          string                `json:",omitempty"`
-	GroupFailover map[int]time.Duration `json:",omitempty"`
-	Availability  float64
-	OutageOrders  int
+	// agreed on a leader among themselves (0 for a group whose leader was
+	// not in the zone; -1 if they did not by the end of the outage);
+	// Failover is the longest of them. GroupClientFailover is the same from
+	// the client side, and ClientFailover the longest of it. Availability
+	// is the fraction of the orders first sent during the outage that were
+	// answered, of OutageOrders such orders; -1 if unknown.
+	Zone                string                `json:",omitempty"`
+	GroupFailover       map[int]time.Duration `json:",omitempty"`
+	GroupClientFailover map[int]time.Duration `json:",omitempty"`
+	Availability        float64
+	OutageOrders        int
 	// Elections is how many elections happened during the run, summed over
 	// the shards and the coordinator (Raft term increases); -1 if unknown.
 	// In a "none" run every one is unnecessary.
@@ -281,8 +302,8 @@ func Campaign(ctx context.Context, c *Cluster, cfg Config) ([]Result, error) {
 		if b, err := json.Marshal(r); err == nil {
 			_, _ = jsonl.Write(append(b, '\n'))
 		}
-		cfg.Logf("run %d: %s  %s  failover %s  recovery %s  elections %d  client p99 %s max %s  bookings %s (%s)  %s  %s %s", i, r.Verdict, r.Fault,
-			secs(r.Failover), secs(r.Recovery), r.Elections, millis(r.P99), millis(r.Max), r.Linearizable, secs(r.CheckTime), r.staleLine(), r.Audit, r.Reason)
+		cfg.Logf("run %d: %s  %s  failover %s ms (client %s ms)  recovery %s  elections %d  client p99 %s max %s  bookings %s (%s)  %s  %s %s", i, r.Verdict, r.Fault,
+			millis(r.Failover), millis(r.ClientFailover), secs(r.Recovery), r.Elections, millis(r.P99), millis(r.Max), r.Linearizable, secs(r.CheckTime), r.staleLine(), r.Audit, r.Reason)
 		_ = w.Write(csvRow(r))
 		w.Flush()
 		_ = os.WriteFile(filepath.Join(cfg.Out, "summary.md"), []byte(cfg.Title+Summarize(results)), 0o644)
@@ -330,7 +351,8 @@ func ReadResults(dir string) ([]Result, error) {
 
 var csvHeader = []string{"run", "verdict", "kind", "fault", "inject_at_s", "heal_at_s", "failover_s", "recovery_s", "elections", "client_p99_ms", "client_max_ms", "audit", "reason",
 	"target", "a_double_booked", "b_confirmed_still_free", "c_unexplained_taken", "d_confirmed_pre_booked", "e_cross_shard_half_booked", "e_taken_by_unconfirmed",
-	"unknown_orders", "bookings", "check_s", "check_detail", "free_mem_gb", "host_free_mem_gb", "stale_browses", "stale_browse_seats", "zone", "availability"}
+	"unknown_orders", "bookings", "check_s", "check_detail", "free_mem_gb", "host_free_mem_gb", "stale_browses", "stale_browse_seats", "zone", "availability",
+	"client_failover_s", "client_spacing_ms", "failover_error"}
 
 func csvRow(r Result) []string {
 	a := r.AuditRules
@@ -342,11 +364,12 @@ func csvRow(r Result) []string {
 		availability = strconv.FormatFloat(r.Availability, 'f', 4, 64)
 	}
 	return []string{strconv.Itoa(r.Run), r.Verdict, string(r.Kind), r.Fault,
-		secs(r.InjectAt), secs(r.HealAt), secs(r.Failover), secs(r.Recovery), strconv.Itoa(r.Elections),
+		secs(r.InjectAt), secs(r.HealAt), secs3(r.Failover), secs(r.Recovery), strconv.Itoa(r.Elections),
 		millis(r.P99), millis(r.Max), r.Audit, r.Reason,
 		r.Target, strconv.Itoa(a.DoubleBooked), strconv.Itoa(a.StillFree), strconv.Itoa(a.Unexplained), strconv.Itoa(a.PreBooked), strconv.Itoa(a.HalfBooked), strconv.Itoa(a.TakenByFailed),
 		strconv.Itoa(r.Unknown()), r.Linearizable, secs(r.CheckTime), r.CheckDetail, gib(r.FreeMem), gib(r.HostFree),
-		strconv.Itoa(r.StaleBrowses), strings.Join(r.StaleSeats, " "), r.Zone, availability}
+		strconv.Itoa(r.StaleBrowses), strings.Join(r.StaleSeats, " "), r.Zone, availability,
+		secs3(r.ClientFailover), millis(r.ClientSpacing), r.FailoverErr}
 }
 
 // guarded runs one run and turns a panic in it into a CRASH result.
@@ -362,7 +385,7 @@ func guarded(i int, run func() Result) (r Result) {
 
 // blank is a result with nothing measured.
 func blank(i int) Result {
-	return Result{Run: i, Target: "-", Linearizable: "-", StaleBrowses: -1, Failover: -1, Recovery: -1, Elections: -1, P99: -1, Max: -1, FreeMem: -1, HostFree: -1, Availability: -1}
+	return Result{Run: i, Target: "-", Linearizable: "-", StaleBrowses: -1, Failover: -1, ClientFailover: -1, ClientSpacing: -1, Recovery: -1, Elections: -1, P99: -1, Max: -1, FreeMem: -1, HostFree: -1, Availability: -1}
 }
 
 // prepareAndRun gets the cluster ready for run i (reset if asked for or
@@ -477,6 +500,7 @@ func runOnce(ctx context.Context, c *Cluster, in *Injector, rnd *rand.Rand, cfg 
 	// so the cluster is never left broken by an interrupted run.
 	sleep(ctx, between(rnd, cfg.InjectAfter))
 	r.InjectAt = time.Since(start)
+	injecting := time.Now()
 	f, err := in.InjectAt(ctx, step.Kind, step.Target)
 	if f != nil {
 		r.Fault, r.Target, r.Zone = f.String(), f.TargetName(), f.Zone
@@ -490,51 +514,47 @@ func runOnce(ctx context.Context, c *Cluster, in *Injector, rnd *rand.Rand, cfg 
 		r.InjectErr = err.Error()
 	}
 	var outage [2]time.Time
+	injectFrom, faultGroup := injecting, -1
 	if f != nil {
 		injected := time.Now()
 		holdFor := between(rnd, cfg.FaultFor)
-		failover := make(chan time.Duration, 1)
-		fctx, stopFailover := context.WithTimeout(ctx, holdFor)
 		group, inGroup := f.Group()
-		go func() {
-			d := time.Duration(-1)
-			if err == nil && inGroup && r.Kind.RemovesLeader() {
-				d = waitFor(fctx, func() bool { return c.agreedLeader(fctx, group, f.Targets) != 0 }, injected)
-			}
-			failover <- d
-		}()
-		// An outage of a zone: how long until each group's nodes outside
-		// the zone agree on a leader among themselves.
-		var perGroup map[int]time.Duration
-		var pg sync.WaitGroup
-		if err == nil && r.Kind == AZOutage {
-			perGroup = map[int]time.Duration{}
-			var mu sync.Mutex
-			for _, g := range GroupIDs() {
-				pg.Add(1)
-				go func() {
-					defer pg.Done()
-					d := waitFor(fctx, func() bool { return c.agreedLeader(fctx, g, f.Targets) != 0 }, injected)
-					mu.Lock()
-					perGroup[g] = d
-					mu.Unlock()
-				}()
-			}
+		if inGroup {
+			faultGroup = group
 		}
-		sleep(ctx, holdFor)
-		stopFailover()
-		r.Failover = <-failover
-		pg.Wait()
-		if perGroup != nil {
-			r.GroupFailover = perGroup
-			for _, d := range perGroup {
-				if d < 0 {
-					r.Failover = -1
-					break
+		// Read near the end of the fault, and inside it so that it does not
+		// last longer: the event that started it, and when the rest of each
+		// group learned of its leader.
+		sleep(ctx, holdFor-min(2*time.Second, holdFor/2))
+		if err == nil && ((inGroup && r.Kind.RemovesLeader()) || r.Kind == AZOutage) {
+			mctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			at, ferr := c.FaultAt(mctx, f, injecting.Add(-time.Second), injected.Add(time.Second))
+			switch {
+			case ferr != nil:
+				r.FailoverErr = "fault time: " + ferr.Error()
+			case r.Kind == AZOutage:
+				r.GroupFailover = map[int]time.Duration{}
+				for _, g := range GroupIDs() {
+					rf := c.raftFailover(mctx, g, f.Targets, at)
+					r.GroupFailover[g] = rf.D
+					if rf.Err != "" && r.FailoverErr == "" {
+						r.FailoverErr = GroupName(g) + ": " + rf.Err
+					}
 				}
-				r.Failover = max(r.Failover, d)
+				for _, d := range r.GroupFailover {
+					if d < 0 {
+						r.Failover = -1
+						break
+					}
+					r.Failover = max(r.Failover, d)
+				}
+			default:
+				rf := c.raftFailover(mctx, group, f.Targets, at)
+				r.Failover, r.FailoverErr = rf.D, rf.Err
 			}
+			cancel()
 		}
+		sleep(ctx, time.Until(injected.Add(holdFor)))
 		outageFrom := injected
 
 		var target uint64
@@ -581,6 +601,38 @@ func runOnce(ctx context.Context, c *Cluster, in *Injector, rnd *rand.Rand, cfg 
 	if r.Kind == AZOutage && !outage[0].IsZero() {
 		if answered, total, err := Availability(dir, outage[0], outage[1]); err == nil && total > 0 {
 			r.Availability, r.OutageOrders = float64(answered)/float64(total), total
+		}
+	}
+	if !outage[0].IsZero() && r.InjectErr == "" && ((r.Kind.RemovesLeader() && faultGroup >= 0) || r.Kind == AZOutage) {
+		groups := GroupIDs()
+		if r.Kind != AZOutage {
+			groups = []int{faultGroup}
+		}
+		shardMap := cfg.ShardMap
+		if shardMap == "" {
+			shardMap = filepath.Join(cfg.DeployDir, "shardmap.json")
+		}
+		// From when the fault was being injected: the first call it caught
+		// may have been sent then.
+		cfs, err := clientFailovers(dir, shardMap, groups, injectFrom, outage[1])
+		if err != nil {
+			cfg.Logf("run %d: client-side failover: %v", i, err)
+		}
+		for _, g := range groups {
+			cf, ok := cfs[g]
+			if !ok || cf.D < 0 {
+				r.ClientFailover = -1
+				break
+			}
+			if r.Kind == AZOutage {
+				if r.GroupClientFailover == nil {
+					r.GroupClientFailover = map[int]time.Duration{}
+				}
+				r.GroupClientFailover[g] = cf.D
+			}
+			if cf.D > r.ClientFailover {
+				r.ClientFailover, r.ClientSpacing = cf.D, cf.Spacing
+			}
 		}
 	}
 	var checkErr error
@@ -757,7 +809,11 @@ func (r Result) outageLine() string {
 	var groups []string
 	for _, g := range GroupIDs() {
 		if d, ok := r.GroupFailover[g]; ok {
-			groups = append(groups, fmt.Sprintf("%s %ss", GroupName(g), secs(d)))
+			c := "-1"
+			if cd, ok := r.GroupClientFailover[g]; ok {
+				c = millis(cd) + " ms"
+			}
+			groups = append(groups, fmt.Sprintf("%s %s ms (client %s)", GroupName(g), millis(d), c))
 		}
 	}
 	availability := "unknown"
@@ -827,7 +883,12 @@ func writeFaultLog(dir string, r Result, bad []ShardHealth) {
 	if r.InjectErr != "" {
 		fmt.Fprintf(&b, "inject error: %s\n", r.InjectErr)
 	}
-	fmt.Fprintf(&b, "failover: %ss\nrecovery: %ss (-1 = not measured)\n", secs(r.Failover), secs(r.Recovery))
+	fmt.Fprintf(&b, "failover (Raft: fault event to the last other node learning of the new leader): %ss\n", secs3(r.Failover))
+	if r.FailoverErr != "" {
+		fmt.Fprintf(&b, "failover not measured: %s\n", r.FailoverErr)
+	}
+	fmt.Fprintf(&b, "failover (client: first call held up to the next answer): %ss, calls to the group at most %s ms apart before it\n", secs3(r.ClientFailover), millis(r.ClientSpacing))
+	fmt.Fprintf(&b, "recovery: %ss (-1 = not measured)\n", secs(r.Recovery))
 	if r.Kind == AZOutage {
 		fmt.Fprintf(&b, "%s\n", r.outageLine())
 	}
@@ -871,10 +932,10 @@ func Summarize(results []Result) string {
 			lin[linearize.Pass], lin[linearize.Fail], lin[linearize.Timeout], len(results)-lin[linearize.Pass]-lin[linearize.Fail]-lin[linearize.Timeout])
 		fmt.Fprintf(&b, "Stale browses (checked separately, reported, never a failure): %d in %d runs\n\n", stale, staleRuns)
 	}
-	fmt.Fprintf(&b, "| Fault | Runs | Pass | Fail | Skip | Failover, median | Failover, max | Recovery, median | Recovery, max | Elections per run | Client p99, median | Client max, median |\n|---|---|---|---|---|---|---|---|---|---|---|---|\n")
+	fmt.Fprintf(&b, "| Fault | Runs | Pass | Fail | Skip | Failover (Raft), median | Failover (Raft), max | Failover (client), median | Failover (client), max | Recovery, median | Recovery, max | Elections per run | Client p99, median | Client max, median |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n")
 	for _, k := range append(slices.Clone(AllKinds), Partition, AZOutage, None) {
 		var n, pass, fail, skip int
-		var fo, rec, p99, mx []float64
+		var fo, cfo, rec, p99, mx []float64
 		elections, counted := 0, 0
 		for _, r := range results {
 			if r.Kind != k {
@@ -886,6 +947,9 @@ func Summarize(results []Result) string {
 				pass++
 				if r.Failover >= 0 {
 					fo = append(fo, r.Failover.Seconds())
+				}
+				if r.ClientFailover > 0 {
+					cfo = append(cfo, r.ClientFailover.Seconds())
 				}
 				if r.Recovery >= 0 {
 					rec = append(rec, r.Recovery.Seconds())
@@ -905,7 +969,8 @@ func Summarize(results []Result) string {
 		if n == 0 {
 			continue
 		}
-		fmed, fmax := medMax(fo)
+		fmed, fmax := medMaxMillis(fo)
+		cmed, cmax := medMaxMillis(cfo)
 		rmed, rmax := medMax(rec)
 		pmed := medianMillis(p99)
 		mmed := medianMillis(mx)
@@ -913,14 +978,14 @@ func Summarize(results []Result) string {
 		if counted > 0 {
 			el = strconv.FormatFloat(float64(elections)/float64(counted), 'f', 1, 64)
 		}
-		fmt.Fprintf(&b, "| %s | %d | %d | %d | %d | %s | %s | %s | %s | %s | %s | %s |\n", k, n, pass, fail, skip, fmed, fmax, rmed, rmax, el, pmed, mmed)
+		fmt.Fprintf(&b, "| %s | %d | %d | %d | %d | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n", k, n, pass, fail, skip, fmed, fmax, cmed, cmax, rmed, rmax, el, pmed, mmed)
 	}
 
 	// One row per run. Audit rules: a double-booked, b confirmed but still
 	// free, c taken with no order, d confirmed but pre-booked, e cross-shard
 	// half-booked + taken by an unconfirmed order.
 	b.WriteString("\nRuns (audit columns are violation counts per rule; e is half-booked + taken-by-unconfirmed; Bookings is the Porcupine verdict, stale browses are reported only):\n\n")
-	b.WriteString("| Run | Fault | Target | Failover | Audit | a | b | c | d | e | Bookings | Stale browses | Check time | UNKNOWN | Elections | Verdict |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n")
+	b.WriteString("| Run | Fault | Target | Failover (Raft / client) | Audit | a | b | c | d | e | Bookings | Stale browses | Check time | UNKNOWN | Elections | Verdict |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n")
 	var tot loadgen.Audit
 	var audits, auditPass, unknown, elections int
 	var checkTime time.Duration
@@ -943,8 +1008,11 @@ func Summarize(results []Result) string {
 			unknown += a.UnknownOrders
 		}
 		failover, check, lz := "-", "-", r.Linearizable
-		if r.Failover >= 0 {
-			failover = secs(r.Failover) + " s"
+		if r.Failover >= 0 || r.ClientFailover > 0 {
+			failover = millis(r.Failover) + " / " + millis(max(r.ClientFailover, -1)) + " ms"
+			if r.ClientFailover == 0 {
+				failover = millis(r.Failover) + " / - ms"
+			}
 		}
 		if lz == "" {
 			lz = "-"
@@ -1018,6 +1086,15 @@ func medianMillis(v []float64) string {
 	return fmt.Sprintf("%.0f ms", v[len(v)/2]*1000)
 }
 
+// medMaxMillis is the median and the largest of v (seconds), in ms.
+func medMaxMillis(v []float64) (string, string) {
+	if len(v) == 0 {
+		return "-", "-"
+	}
+	slices.Sort(v)
+	return fmt.Sprintf("%.0f ms", v[len(v)/2]*1000), fmt.Sprintf("%.0f ms", v[len(v)-1]*1000)
+}
+
 func medMax(v []float64) (string, string) {
 	if len(v) == 0 {
 		return "-", "-"
@@ -1053,6 +1130,14 @@ func millis(d time.Duration) string {
 		return "-1"
 	}
 	return strconv.FormatFloat(float64(d)/float64(time.Millisecond), 'f', 0, 64)
+}
+
+// secs3 is secs to the millisecond.
+func secs3(d time.Duration) string {
+	if d < 0 {
+		return "-1"
+	}
+	return strconv.FormatFloat(d.Seconds(), 'f', 3, 64)
 }
 
 func secs(d time.Duration) string {

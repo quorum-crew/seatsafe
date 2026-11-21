@@ -164,6 +164,7 @@ func main() {
 		}
 		defer cleanup()
 		c, cfg.MinFreeMem, cfg.WidenFor = remote, 0, clusterctl.ReadWiden
+		cfg.ShardMap = filepath.Join(*genDir, "shardmap.json")
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

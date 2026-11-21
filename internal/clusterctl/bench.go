@@ -324,6 +324,7 @@ func (c *Ctl) benchFault(ctx context.Context, v Variant, run *BenchRun, o BenchO
 		InjectAfter: [2]time.Duration{10 * time.Second, 10 * time.Second}, FaultFor: [2]time.Duration{10 * time.Second, 10 * time.Second},
 		HealTimeout: 2 * time.Minute, Workload: "flash", Rate: o.Rate, Duration: dur, BrowseRate: 5,
 		Linearizable: true, CheckTimeout: o.CheckTimeout, WidenFor: ReadWiden, Out: run.Dir, Logf: c.Logf,
+		ShardMap: filepath.Join(c.Dir, "shardmap.json"),
 	})
 	if err != nil {
 		return err
@@ -338,6 +339,7 @@ func (c *Ctl) benchFault(ctx context.Context, v Variant, run *BenchRun, o BenchO
 		}
 	}
 	set("failover_s", r.Failover.Seconds(), r.Failover >= 0)
+	set("client_failover_s", r.ClientFailover.Seconds(), r.ClientFailover > 0)
 	set("recovery_s", r.Recovery.Seconds(), r.Recovery >= 0)
 	set("elections", float64(r.Elections), r.Elections >= 0)
 	set("p99_ms", float64(r.P99)/float64(time.Millisecond), r.P99 >= 0)
@@ -490,7 +492,7 @@ func (c *Ctl) saveNodeMetrics(ctx context.Context, dir string) {
 var benchColumns = [][2]string{
 	{"max_sustainable_per_s", "Max sustainable /s"}, {"achieved_per_s", "Achieved /s"}, {"confirmed_orders_per_s", "Confirmed orders /s"},
 	{"confirmed_seats_per_s", "Confirmed seats /s"}, {"p50_ms", "p50 ms"}, {"p99_ms", "p99 ms"}, {"p99_9_ms", "p99.9 ms"}, {"max_ms", "Max ms"},
-	{"conflict_pct", "Conflict %"}, {"unknown_orders", "UNKNOWN orders"}, {"failover_s", "Failover s"}, {"recovery_s", "Recovery s"},
+	{"conflict_pct", "Conflict %"}, {"unknown_orders", "UNKNOWN orders"}, {"failover_s", "Failover (Raft) s"}, {"client_failover_s", "Failover (client) s"}, {"recovery_s", "Recovery s"},
 	{"availability_pct", "Availability in the outage %"}, {"elections", "Elections"},
 	{"cpu_storage_max_pct", "Storage CPU, busiest host %"}, {"cpu_router_max_pct", "Router CPU, busiest host %"}, {"cpu_loadgen_max_pct", "Loadgen CPU, busiest host %"},
 }
@@ -592,7 +594,7 @@ func BenchTable(p Preset, runs []BenchRun) string {
 		var parts []string
 		for _, k := range sortedMetricKeys(r.Metrics) {
 			if strings.HasPrefix(k, "failover_") && k != "failover_s" {
-				parts = append(parts, fmt.Sprintf("%s %.2f s", strings.ReplaceAll(strings.TrimSuffix(strings.TrimPrefix(k, "failover_"), "_s"), "_", " "), r.Metrics[k]))
+				parts = append(parts, fmt.Sprintf("%s %.3f s", strings.ReplaceAll(strings.TrimSuffix(strings.TrimPrefix(k, "failover_"), "_s"), "_", " "), r.Metrics[k]))
 			}
 		}
 		if len(parts) > 0 {
