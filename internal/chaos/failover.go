@@ -30,11 +30,14 @@ import (
 //     stamped by each node's Raft loop). Both are read after the fault is
 //     over. Clocks: one machine's on the local cluster; on AWS, the hosts'
 //     NTP-disciplined clocks (see ClockReport for their error bound).
-//   - Client side: from the load generator's history, the longest stretch
-//     during the fault in which no call touching the group was answered,
-//     taken from the start of the first call it caught to the next answer:
-//     leader_recovery_seconds of the router, seen one hop further out. Its
-//     resolution is the spacing of calls to the group (ClientFailover.Spacing).
+//   - Client side: from the load generator's history, the order touching
+//     the group, first sent during the fault, that waited longest: from its
+//     first attempt to the answer of its last, retries with the same
+//     request_id on other routers included. It is leader_recovery_seconds
+//     (first failed attempt to the next answer) seen one hop further out,
+//     taken per order, so that a router that recovers late is not hidden by
+//     one that recovers early. Its resolution is the spacing of the group's
+//     orders before it (ClientFailover.Spacing).
 
 // Event is one fault-starting event of a container: kill, pause, disconnect,
 // or partition.
@@ -233,14 +236,18 @@ func (c *Cluster) raftFailover(ctx context.Context, group int, exclude []string,
 
 // ClientFailover is a group's failover as the load generator saw it.
 type ClientFailover struct {
-	D time.Duration // first call caught by the stall to the next answer; -1 if not found
-	// Gap is the stall itself: from the last answer before it to the first
-	// after it.
-	Gap time.Duration
-	// Spacing is the longest time between two calls touching the group in
-	// the second before the stall: the client's resolution.
+	// D is how long the order that waited longest waited: from its first
+	// attempt to its answer; -1 if no order of the group was sent during
+	// the fault. Start is its first attempt (history time base).
+	D     time.Duration
+	Start int64
+	// Spacing is the longest time between two orders of the group being
+	// first sent, in the second before Start: the client's resolution.
 	Spacing time.Duration
-	Calls   int // calls touching the group in the run
+	// Orders is how many orders of the group were first sent during the
+	// fault, and Unanswered how many of them got no answer at all (each
+	// counts with its last attempt's return, a lower bound).
+	Orders, Unanswered int
 }
 
 // GroupOf returns, for the shard map at path, a function telling whether an
@@ -284,65 +291,60 @@ func shardOf(m *shardmap.Map, seat string) int {
 	return int(sh)
 }
 
-// MeasureClientFailover finds, among the attempts touching a group, the
-// longest stretch with no answer that overlaps [from, to) (ns in the
-// history's time base), and returns the time from the call of the first
-// attempt it caught to the answer that ended it. An attempt is caught if it
-// was called before that answer and either returned after it or failed
-// during the stretch.
+// MeasureClientFailover finds, among the orders touching a group whose
+// first attempt was in [from, to) (ns in the history's time base), the one
+// that waited longest from its first attempt to its answer (the return of
+// its first OK attempt, or of its last attempt if none was OK).
 func MeasureClientFailover(attempts []loadgen.Attempt, touches func(loadgen.Attempt) bool, from, to int64) ClientFailover {
-	cf := ClientFailover{D: -1, Gap: -1, Spacing: -1}
-	var mine []loadgen.Attempt
-	var answers []int64
+	cf := ClientFailover{D: -1, Spacing: -1}
+	type order struct {
+		first, answer, last int64
+		ok                  bool
+	}
+	orders := map[string]*order{}
 	for _, a := range attempts {
 		if !touches(a) {
 			continue
 		}
-		mine = append(mine, a)
-		if a.Code == "OK" {
-			answers = append(answers, a.ReturnNs)
+		o := orders[a.RequestID]
+		if o == nil {
+			o = &order{first: a.CallNs, answer: -1, last: a.ReturnNs}
+			orders[a.RequestID] = o
+		}
+		o.first, o.last = min(o.first, a.CallNs), max(o.last, a.ReturnNs)
+		if a.Code == "OK" && (!o.ok || a.ReturnNs < o.answer) {
+			o.answer, o.ok = a.ReturnNs, true
 		}
 	}
-	cf.Calls = len(mine)
-	sort.Slice(answers, func(i, j int) bool { return answers[i] < answers[j] })
-	best := -1
-	for i := 1; i < len(answers); i++ {
-		a, b := answers[i-1], answers[i]
-		if b <= from || a >= to {
+	var starts []int64
+	for _, o := range orders {
+		starts = append(starts, o.first)
+		if o.first < from || o.first >= to {
 			continue
 		}
-		if best < 0 || b-a > answers[best]-answers[best-1] {
-			best = i
+		cf.Orders++
+		end := o.answer
+		if !o.ok {
+			cf.Unanswered++
+			end = o.last
+		}
+		if d := time.Duration(end - o.first); d > cf.D || (d == cf.D && o.first < cf.Start) {
+			cf.D, cf.Start = d, o.first
 		}
 	}
-	if best < 0 {
+	if cf.D < 0 {
 		return cf
 	}
-	a, b := answers[best-1], answers[best]
-	cf.Gap = time.Duration(b - a)
-	first := int64(-1)
-	for _, x := range mine {
-		if x.CallNs >= b {
+	sort.Slice(starts, func(i, j int) bool { return starts[i] < starts[j] })
+	prev := int64(-1)
+	for _, t := range starts {
+		if t < cf.Start-int64(time.Second) || t > cf.Start {
 			continue
 		}
-		caught := x.ReturnNs >= b || (x.Code != "OK" && x.ReturnNs > a)
-		if caught && (first < 0 || x.CallNs < first) {
-			first = x.CallNs
+		if prev >= 0 {
+			cf.Spacing = max(cf.Spacing, time.Duration(t-prev))
 		}
-	}
-	if first < 0 {
-		first = a
-	}
-	cf.D = time.Duration(b - first)
-	var calls []int64
-	for _, x := range mine {
-		if x.CallNs >= first-int64(time.Second) && x.CallNs <= first {
-			calls = append(calls, x.CallNs)
-		}
-	}
-	sort.Slice(calls, func(i, j int) bool { return calls[i] < calls[j] })
-	for i := 1; i < len(calls); i++ {
-		cf.Spacing = max(cf.Spacing, time.Duration(calls[i]-calls[i-1]))
+		prev = t
 	}
 	return cf
 }

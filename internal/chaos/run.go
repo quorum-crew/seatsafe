@@ -161,11 +161,11 @@ type Result struct {
 	// FailoverErr says why it was not measured.
 	//
 	// ClientFailover is the client side: in the load generator's history,
-	// from the first call to the group that the failover held up to the
-	// next answer (see MeasureClientFailover); -1, or 0 in results
-	// recorded before it existed, if not measured.
-	// ClientSpacing is its resolution, the longest gap between calls to
-	// the group just before.
+	// the longest any order touching the group and first sent during the
+	// fault waited, from its first attempt to its answer, retries included
+	// (see MeasureClientFailover); -1, or 0 in results recorded before it
+	// existed, if not measured. ClientSpacing is its resolution, the
+	// longest gap between the group's orders just before that order.
 	//
 	// Recovery is the time from healing until every replica was back,
 	// agreed on the leader and had applied everything committed when the
@@ -887,7 +887,7 @@ func writeFaultLog(dir string, r Result, bad []ShardHealth) {
 	if r.FailoverErr != "" {
 		fmt.Fprintf(&b, "failover not measured: %s\n", r.FailoverErr)
 	}
-	fmt.Fprintf(&b, "failover (client: first call held up to the next answer): %ss, calls to the group at most %s ms apart before it\n", secs3(r.ClientFailover), millis(r.ClientSpacing))
+	fmt.Fprintf(&b, "failover (client: the longest an order of the group sent during the fault waited, first attempt to answer): %ss, orders to the group at most %s ms apart before it\n", secs3(r.ClientFailover), millis(r.ClientSpacing))
 	fmt.Fprintf(&b, "recovery: %ss (-1 = not measured)\n", secs(r.Recovery))
 	if r.Kind == AZOutage {
 		fmt.Fprintf(&b, "%s\n", r.outageLine())

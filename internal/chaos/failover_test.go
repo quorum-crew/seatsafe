@@ -14,37 +14,51 @@ import (
 
 const msNs = int64(time.Millisecond)
 
-// A call every 10 ms to the group, answered 5 ms later, except that from
-// 1002 ms nothing is answered until 1400 ms: the call of 1000 ms is the first
-// one held up, so the client-side failover is 400 ms. Calls to another group
-// go on, and a call of the group that failed fast during the stall counts as
-// held up too.
+// An order every 10 ms to the group, through two routers in turn, answered
+// 5 ms later. At 1002 ms the group's leader goes away. Router a finds the new
+// one at 1300 ms, router b only at 1700 ms: the orders through b wait
+// longest, and the one sent at 1010 ms waits 690 ms. One order through a got
+// UNAVAILABLE at once and was answered on its retry, with the same
+// request_id, at 1300 ms. Orders to another group go on.
 func TestMeasureClientFailover(t *testing.T) {
 	var attempts []loadgen.Attempt
-	add := func(seat string, call, ret int64, code string) {
-		attempts = append(attempts, loadgen.Attempt{RequestID: fmt.Sprint(len(attempts)), Seats: []string{seat}, CallNs: call, ReturnNs: ret, Code: code})
+	add := func(id, seat string, call, ret int64, code string) {
+		attempts = append(attempts, loadgen.Attempt{RequestID: id, Seats: []string{seat}, CallNs: call, ReturnNs: ret, Code: code})
 	}
+	n := 0
 	for t := int64(0); t < 2000*msNs; t += 10 * msNs {
+		n++
 		ret := t + 5*msNs
-		if t >= 1000*msNs && t < 1400*msNs {
-			ret = 1400*msNs + (t-1000*msNs)/100
+		viaB := n%2 == 0
+		switch {
+		case t >= 1000*msNs && t < 1300*msNs && !viaB:
+			ret = 1300 * msNs
+		case t >= 1000*msNs && t < 1700*msNs && viaB:
+			ret = 1700 * msNs
 		}
-		add("e/mine/1", t, ret, "OK")
-		add("e/other/1", t+msNs, t+6*msNs, "OK")
+		add(fmt.Sprint("m", n), "e/mine/1", t, ret, "OK")
+		add(fmt.Sprint("o", n), "e/other/1", t+msNs, t+6*msNs, "OK")
 	}
-	add("e/mine/2", 1050*msNs, 1100*msNs, "Unavailable")
+	add("retried", "e/mine/2", 1050*msNs, 1051*msNs, "Unavailable")
+	add("retried", "e/mine/2", 1061*msNs, 1300*msNs, "OK")
+	add("lost", "e/mine/3", 1100*msNs, 1600*msNs, "DeadlineExceeded")
 	touches := func(a loadgen.Attempt) bool { return strings.Contains(a.Seats[0], "/mine/") }
 
 	cf := MeasureClientFailover(attempts, touches, 900*msNs, 1600*msNs)
-	if cf.D != 400*time.Millisecond || cf.Gap != 405*time.Millisecond || cf.Spacing != 10*time.Millisecond || cf.Calls != 201 {
-		t.Fatalf("%+v, want D 400ms, Gap 405ms, Spacing 10ms, 201 calls", cf)
+	if cf.D != 690*time.Millisecond || cf.Start != 1010*msNs || cf.Spacing != 10*time.Millisecond || cf.Orders != 72 || cf.Unanswered != 1 {
+		t.Fatalf("%+v, want 690ms from 1010ms, spacing 10ms, 72 orders, 1 unanswered", cf)
 	}
-	// The stall does not overlap the window: nothing is found there but the
-	// ordinary spacing of answers.
-	if cf := MeasureClientFailover(attempts, touches, 1500*msNs, 1900*msNs); cf.Gap != 10*time.Millisecond || cf.D != 5*time.Millisecond {
-		t.Fatalf("outside the stall: %+v", cf)
+	// Away from the fault an order waits its 5 ms.
+	if cf := MeasureClientFailover(attempts, touches, 1750*msNs, 1900*msNs); cf.D != 5*time.Millisecond {
+		t.Fatalf("outside the fault: %+v", cf)
 	}
-	if cf := MeasureClientFailover(nil, touches, 0, 1); cf.D != -1 || cf.Gap != -1 {
+	// The retried order alone: from its first attempt to the answer of its
+	// retry.
+	only := func(a loadgen.Attempt) bool { return a.RequestID == "retried" }
+	if cf := MeasureClientFailover(attempts, only, 0, 2000*msNs); cf.D != 250*time.Millisecond {
+		t.Fatalf("retried order: %+v", cf)
+	}
+	if cf := MeasureClientFailover(nil, touches, 0, 1); cf.D != -1 || cf.Orders != 0 {
 		t.Fatalf("no calls: %+v", cf)
 	}
 }
