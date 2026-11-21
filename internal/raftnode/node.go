@@ -148,6 +148,11 @@ type Status struct {
 	// Ready that first named it. Zero when no leader is known. Chaos runs
 	// read it to time a failover without polling.
 	LeaderSince time.Time
+	// PrevLeaderHeard is when this node last received a message from its
+	// previous leader, before it lost or replaced it. With a heartbeat
+	// every tick, it is when that leader went away, to within a tick: a
+	// failover is from it to LeaderSince. Zero if there was none.
+	PrevLeaderHeard time.Time
 
 	// Followers is filled on the leader only: how far each follower's log
 	// has caught up. Used for replication-lag metrics.
@@ -206,6 +211,12 @@ type Node struct {
 	loopLead    uint64
 	sinceLead   atomic.Uint64
 	leaderSince atomic.Int64
+	// stepLead is loopLead for Step to read; heard is when Step last got a
+	// message from it, and prevHeard what heard was when the loop moved
+	// off that leader (UnixNano, 0 = never).
+	stepLead  atomic.Uint64
+	heard     atomic.Int64
+	prevHeard atomic.Int64
 
 	stop     chan struct{}
 	done     chan struct{}
@@ -720,9 +731,14 @@ func (n *Node) noteLeader(lead uint64, now time.Time) {
 	if lead == n.loopLead {
 		return
 	}
+	if n.loopLead != raft.None {
+		n.prevHeard.Store(n.heard.Load())
+	}
 	n.loopLead = lead
 	n.leaderSince.Store(now.UnixNano())
 	n.sinceLead.Store(lead)
+	n.heard.Store(0)
+	n.stepLead.Store(lead)
 }
 
 // leadershipChanged records a SoftState change and reports whether pending
@@ -801,6 +817,9 @@ func (n *Node) propose(ctx context.Context, data []byte, checkLeader bool) (any,
 
 // Step feeds a message received from a peer into Raft.
 func (n *Node) Step(ctx context.Context, m raftpb.Message) error {
+	if m.From != raft.None && m.From == n.stepLead.Load() {
+		n.heard.Store(time.Now().UnixNano())
+	}
 	return n.raft.Step(ctx, m)
 }
 
@@ -831,6 +850,9 @@ func (n *Node) Status() Status {
 	// only for the leader it belongs to.
 	if ns := n.leaderSince.Load(); out.Leader != raft.None && n.sinceLead.Load() == out.Leader {
 		out.LeaderSince = time.Unix(0, ns)
+	}
+	if ns := n.prevHeard.Load(); ns != 0 {
+		out.PrevLeaderHeard = time.Unix(0, ns)
 	}
 	if last, err := n.storage.LastIndex(); err == nil {
 		out.LastIndex = last
