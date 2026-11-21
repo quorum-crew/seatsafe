@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/quorum-crew/seatsafe/internal/chaos"
 	"github.com/quorum-crew/seatsafe/internal/inventory"
 	"github.com/quorum-crew/seatsafe/internal/loadgen"
 )
@@ -209,6 +210,7 @@ func (c *Ctl) load(ctx context.Context, dir string, args []string) (*loadgen.Sum
 	// One machine alone: the load generator does everything itself.
 	if n == 1 {
 		h := hosts[0]
+		chaos.LoadStarted(ctx, time.Now())
 		out, runErr := c.Exec.Run(ctx, h, c.loadgenRun(h, results(h), c.loadgenName(h), workerArgs(0, 0)))
 		_ = os.WriteFile(filepath.Join(dir, "worker-0.txt"), []byte(out), 0o644)
 		if err := c.Exec.Fetch(ctx, h, results(h)+"/w0", dir); err != nil && runErr == nil {
@@ -238,6 +240,7 @@ func (c *Ctl) load(ctx context.Context, dir string, args []string) (*loadgen.Sum
 		startAt = float64(time.Now().Unix())
 	}
 	startAt += lead.Seconds()
+	chaos.LoadStarted(ctx, time.Unix(0, int64(startAt*1e9)))
 
 	workerDirs := make([]string, n)
 	var mu sync.Mutex

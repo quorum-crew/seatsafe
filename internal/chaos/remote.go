@@ -46,13 +46,31 @@ type Remote interface {
 	Logs(ctx context.Context) (string, error)
 	// Load runs the load generator with args (everything after "loadgen",
 	// with container paths /deploy for the dataset and /out for the
-	// output), on as many machines as it has. When it returns, dir holds
-	// one run's history.jsonl, audit.json and summary.json, and the
-	// returned text is the load generator's summary.
+	// output), on as many machines as it has. It calls LoadStarted(ctx, t)
+	// once it knows when the load generators start sending (after their
+	// setup, at a common start time that may still be ahead): faults are
+	// timed from then. When it returns, dir holds one run's history.jsonl,
+	// audit.json and summary.json, and the returned text is the load
+	// generator's summary.
 	Load(ctx context.Context, dir string, args []string) (string, error)
 	// Zones returns the services in each availability zone: every node of
 	// a Raft group, and whatever else of SeatSafe runs there.
 	Zones() map[string][]string
+}
+
+type loadStartKey struct{}
+
+// WithLoadStart returns a context whose LoadStarted calls f.
+func WithLoadStart(ctx context.Context, f func(time.Time)) context.Context {
+	return context.WithValue(ctx, loadStartKey{}, f)
+}
+
+// LoadStarted tells the chaos run that the load starts at t. A Remote's
+// Load calls it; without WithLoadStart it does nothing.
+func LoadStarted(ctx context.Context, t time.Time) {
+	if f, ok := ctx.Value(loadStartKey{}).(func(time.Time)); ok {
+		f(t)
+	}
 }
 
 // zones returns the services of each availability zone. The Compose cluster

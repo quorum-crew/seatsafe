@@ -192,3 +192,34 @@ func TestEventsCmd(t *testing.T) {
 		t.Fatalf("%+v", evs)
 	}
 }
+
+// On a remote cluster the load generators start together some time after
+// the load is asked for (a baseline read, then a common start time). The
+// fault is timed from that start, so it never comes before the load.
+func TestFaultWaitsForTheLoad(t *testing.T) {
+	r := &fakeRemote{startIn: 600 * time.Millisecond}
+	var asked time.Time
+	r.load = func(dir string, _ []string) (string, error) {
+		asked = time.Now()
+		time.Sleep(1500 * time.Millisecond)
+		outageRun(t, dir, asked, nil)
+		return consolePass, nil
+	}
+	cfg := Config{Runs: 1, Seed: 5, Plan: []Step{{KillLeader, TargetShard}},
+		InjectAfter: [2]time.Duration{200 * time.Millisecond, 200 * time.Millisecond}, FaultFor: [2]time.Duration{300 * time.Millisecond, 300 * time.Millisecond},
+		HealTimeout: 5 * time.Second, Duration: time.Second, Resume: true, Out: t.TempDir(), Logf: func(string, ...any) {}}
+	results, err := Campaign(context.Background(), &Cluster{Remote: r}, cfg)
+	if err != nil || len(results) != 1 || results[0].Verdict != VerdictPass {
+		t.Fatalf("%+v %v", results, err)
+	}
+	var killed time.Time
+	for _, at := range r.faultAt {
+		killed = at
+	}
+	if d := killed.Sub(asked); d < 800*time.Millisecond {
+		t.Fatalf("killed %v after the load was asked for; the load starts after 600ms and the fault 200ms into it", d)
+	}
+	if res := results[0]; res.InjectAt < 200*time.Millisecond || res.InjectAt > 400*time.Millisecond || res.FaultAtUnixNs != killed.UnixNano() || res.LeaderAtUnixNs == 0 {
+		t.Fatalf("inject at %v, fault at %d, leader at %d", res.InjectAt, res.FaultAtUnixNs, res.LeaderAtUnixNs)
+	}
+}

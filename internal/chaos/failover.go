@@ -241,6 +241,8 @@ type ClientFailover struct {
 	// the fault. Start is its first attempt (history time base).
 	D     time.Duration
 	Start int64
+	// StartUnixNs is Start on the wall clock (set by clientFailovers).
+	StartUnixNs int64
 	// Spacing is the longest time between two orders of the group being
 	// first sent, in the second before Start: the client's resolution.
 	Spacing time.Duration
@@ -380,8 +382,12 @@ func clientFailovers(dir, shardMap string, groups []int, from, to time.Time) (ma
 	}
 	out := map[int]ClientFailover{}
 	for _, g := range groups {
-		out[g] = MeasureClientFailover(attempts, func(a loadgen.Attempt) bool { return touches(a, g) },
+		cf := MeasureClientFailover(attempts, func(a loadgen.Attempt) bool { return touches(a, g) },
 			from.UnixNano()-sum.Started, to.UnixNano()-sum.Started)
+		if cf.D >= 0 {
+			cf.StartUnixNs = sum.Started + cf.Start
+		}
+		out[g] = cf
 	}
 	return out, nil
 }

@@ -171,11 +171,21 @@ type Result struct {
 	// agreed on the leader and had applied everything committed when the
 	// fault was healed; -1 if not measured. It is still sampled (a round
 	// of metrics reads, then 100 ms), so it is approximate.
-	Failover       time.Duration
-	FailoverErr    string `json:",omitempty"`
-	ClientFailover time.Duration
-	ClientSpacing  time.Duration
-	Recovery       time.Duration
+	Failover    time.Duration
+	FailoverErr string `json:",omitempty"`
+	// FaultAtUnixNs is when the fault's event says it took effect, and
+	// LeaderAtUnixNs when the last other node learned of the new leader
+	// (the group's, or the latest of any group's for an az-outage);
+	// ClientStartUnixNs is when the order that waited longest was first
+	// sent. 0 if not known. They let one check the two failovers against
+	// each other: an order held up but sent before the fault event would
+	// mean the event came late.
+	FaultAtUnixNs     int64 `json:",omitempty"`
+	LeaderAtUnixNs    int64 `json:",omitempty"`
+	ClientStartUnixNs int64 `json:",omitempty"`
+	ClientFailover    time.Duration
+	ClientSpacing     time.Duration
+	Recovery          time.Duration
 	// For an az-outage. Zone is the zone taken down. GroupFailover is, for
 	// every Raft group, the time from the outage until its remaining nodes
 	// agreed on a leader among themselves (0 for a group whose leader was
@@ -480,16 +490,34 @@ func runOnce(ctx context.Context, c *Cluster, in *Injector, rnd *rand.Rand, cfg 
 	}
 	loadDone := make(chan loadResult, 1)
 	start := time.Now()
+	started := make(chan time.Time, 1)
 	go func() {
 		var out string
 		var err error
 		if c.Remote != nil {
-			out, err = c.Remote.Load(ctx, dir, args[loadFrom:])
+			lctx := WithLoadStart(ctx, func(t time.Time) {
+				select {
+				case started <- t:
+				default:
+				}
+			})
+			out, err = c.Remote.Load(lctx, dir, args[loadFrom:])
 		} else {
 			out, err = c.Docker.Run(ctx, args...)
 		}
 		loadDone <- loadResult{out, err}
 	}()
+	// On a remote cluster the load generators first read the seats and
+	// then start together, some seconds later: the fault is timed from
+	// then, not from now, or it could come before any load.
+	if c.Remote != nil {
+		select {
+		case start = <-started:
+		case ld := <-loadDone:
+			loadDone <- ld
+		case <-ctx.Done():
+		}
+	}
 	defer func() {
 		if ctx.Err() != nil && c.Remote == nil {
 			_, _ = c.Docker.Run(context.Background(), "rm", "-f", name)
@@ -498,7 +526,7 @@ func runOnce(ctx context.Context, c *Cluster, in *Injector, rnd *rand.Rand, cfg 
 
 	// The fault: inject, hold, heal. Healing always runs, even on Ctrl-C,
 	// so the cluster is never left broken by an interrupted run.
-	sleep(ctx, between(rnd, cfg.InjectAfter))
+	sleep(ctx, time.Until(start.Add(between(rnd, cfg.InjectAfter))))
 	r.InjectAt = time.Since(start)
 	injecting := time.Now()
 	f, err := in.InjectAt(ctx, step.Kind, step.Target)
@@ -529,6 +557,9 @@ func runOnce(ctx context.Context, c *Cluster, in *Injector, rnd *rand.Rand, cfg 
 		if err == nil && ((inGroup && r.Kind.RemovesLeader()) || r.Kind == AZOutage) {
 			mctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			at, ferr := c.FaultAt(mctx, f, injecting.Add(-time.Second), injected.Add(time.Second))
+			if ferr == nil {
+				r.FaultAtUnixNs = at.UnixNano()
+			}
 			switch {
 			case ferr != nil:
 				r.FailoverErr = "fault time: " + ferr.Error()
@@ -537,6 +568,9 @@ func runOnce(ctx context.Context, c *Cluster, in *Injector, rnd *rand.Rand, cfg 
 				for _, g := range GroupIDs() {
 					rf := c.raftFailover(mctx, g, f.Targets, at)
 					r.GroupFailover[g] = rf.D
+					if rf.D >= 0 {
+						r.LeaderAtUnixNs = max(r.LeaderAtUnixNs, rf.Since.UnixNano())
+					}
 					if rf.Err != "" && r.FailoverErr == "" {
 						r.FailoverErr = GroupName(g) + ": " + rf.Err
 					}
@@ -551,6 +585,9 @@ func runOnce(ctx context.Context, c *Cluster, in *Injector, rnd *rand.Rand, cfg 
 			default:
 				rf := c.raftFailover(mctx, group, f.Targets, at)
 				r.Failover, r.FailoverErr = rf.D, rf.Err
+				if rf.D >= 0 {
+					r.LeaderAtUnixNs = rf.Since.UnixNano()
+				}
 			}
 			cancel()
 		}
@@ -631,7 +668,7 @@ func runOnce(ctx context.Context, c *Cluster, in *Injector, rnd *rand.Rand, cfg 
 				r.GroupClientFailover[g] = cf.D
 			}
 			if cf.D > r.ClientFailover {
-				r.ClientFailover, r.ClientSpacing = cf.D, cf.Spacing
+				r.ClientFailover, r.ClientSpacing, r.ClientStartUnixNs = cf.D, cf.Spacing, cf.StartUnixNs
 			}
 		}
 	}
@@ -888,6 +925,10 @@ func writeFaultLog(dir string, r Result, bad []ShardHealth) {
 		fmt.Fprintf(&b, "failover not measured: %s\n", r.FailoverErr)
 	}
 	fmt.Fprintf(&b, "failover (client: the longest an order of the group sent during the fault waited, first attempt to answer): %ss, orders to the group at most %s ms apart before it\n", secs3(r.ClientFailover), millis(r.ClientSpacing))
+	if r.FaultAtUnixNs != 0 && r.ClientStartUnixNs != 0 {
+		fmt.Fprintf(&b, "the order that waited longest was first sent %+d ms from the fault event (negative: before it)\n",
+			(r.ClientStartUnixNs-r.FaultAtUnixNs)/int64(time.Millisecond))
+	}
 	fmt.Fprintf(&b, "recovery: %ss (-1 = not measured)\n", secs(r.Recovery))
 	if r.Kind == AZOutage {
 		fmt.Fprintf(&b, "%s\n", r.outageLine())

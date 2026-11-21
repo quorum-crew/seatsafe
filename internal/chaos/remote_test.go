@@ -30,7 +30,8 @@ type fakeRemote struct {
 	metricsDelay time.Duration // while a fault is in place, every /metrics read takes this long
 	events       map[string][]Event
 	faultAt      map[string]time.Time
-	started      time.Time // when node 2 became leader
+	started      time.Time     // when node 2 became leader
+	startIn      time.Duration // the load generators start this long after Load is called
 }
 
 func (r *fakeRemote) note(format string, args ...any) {
@@ -156,8 +157,9 @@ func (r *fakeRemote) Reset(context.Context) error {
 
 func (r *fakeRemote) Logs(context.Context) (string, error) { return "the logs\n", nil }
 
-func (r *fakeRemote) Load(_ context.Context, dir string, args []string) (string, error) {
+func (r *fakeRemote) Load(ctx context.Context, dir string, args []string) (string, error) {
 	r.note("load %s", strings.Join(args, " "))
+	LoadStarted(ctx, time.Now().Add(r.startIn))
 	return r.load(dir, args)
 }
 
