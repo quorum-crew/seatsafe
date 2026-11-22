@@ -58,9 +58,9 @@ variable "monitor_instance_type" {
 }
 
 variable "routers" {
-  description = "Number of routers."
+  description = "Number of routers. Three puts one in each zone, so a zone outage takes a third of the routers, not half."
   type        = number
-  default     = 2
+  default     = 3
 }
 
 variable "loadgens" {

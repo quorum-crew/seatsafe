@@ -21,6 +21,17 @@ dnf install -y iptables-nft iproute-tc
 systemctl enable --now docker
 usermod -aG docker ec2-user
 
+# clusterctl's config directory: never under /data, which a stop wipes.
+install -d -m 755 -o ec2-user -g ec2-user /opt/seatsafe
+%{ if campaign_key != "" ~}
+# The cluster's campaign key (loadgen-1 only), for detached campaigns.
+cat > /opt/seatsafe/ssh_key <<'CAMPAIGNKEY'
+${trimspace(campaign_key)}
+CAMPAIGNKEY
+chown ec2-user:ec2-user /opt/seatsafe/ssh_key
+chmod 600 /opt/seatsafe/ssh_key
+%{ endif ~}
+
 %{ if data_disk ~}
 # The instance's local NVMe at /data: Raft log and snapshots. It is wiped
 # whenever the instance is stopped (not on reboot); nofail lets the host boot
@@ -45,6 +56,7 @@ chown ec2-user:ec2-user /data
 
 # chronyd syncs to the Amazon Time Sync Service by default on AL2023; make
 # sure it runs, since the load generators' histories are compared across hosts.
+dnf install -y chrony
 systemctl enable --now chronyd
 
 touch /var/lib/seatsafe-ready

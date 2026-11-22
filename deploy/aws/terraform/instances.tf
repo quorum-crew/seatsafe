@@ -42,6 +42,15 @@ locals {
   hosts = merge(local.storage, local.coordinators, local.routers, local.loadgens, local.monitor)
 }
 
+# A key of the cluster's own for unattended campaigns: loadgen-1 has the
+# private half at /opt/seatsafe/ssh_key and every host accepts it, so a
+# detached campaign never needs one of our personal keys. ssh is only open
+# inside the cluster and from admin_cidrs, so the key is useless elsewhere.
+# It lives in the (local, git-ignored) Terraform state.
+resource "tls_private_key" "campaign" {
+  algorithm = "ED25519"
+}
+
 resource "aws_key_pair" "main" {
   key_name   = "seatsafe"
   public_key = var.ssh_public_keys[0]
@@ -57,9 +66,10 @@ resource "aws_instance" "host" {
   vpc_security_group_ids = each.value.role == "monitor" ? [aws_security_group.hosts.id, aws_security_group.monitor.id] : [aws_security_group.hosts.id]
 
   user_data = templatefile("${path.module}/user_data.sh.tftpl", {
-    hostname  = each.key
-    data_disk = each.value.data_disk
-    ssh_keys  = var.ssh_public_keys
+    hostname     = each.key
+    data_disk    = each.value.data_disk
+    ssh_keys     = concat(var.ssh_public_keys, [tls_private_key.campaign.public_key_openssh])
+    campaign_key = each.key == "loadgen-1" ? tls_private_key.campaign.private_key_openssh : ""
   })
   user_data_replace_on_change = true
 

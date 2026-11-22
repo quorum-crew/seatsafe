@@ -9,13 +9,13 @@ drivers read.
 |---|---|---|---|
 | storage (`shardS-nodeN`) | 9 | c6id.large (2 vCPU, 4 GiB) | local NVMe at `/data` |
 | coordinator (`coord-N`) | 3 | c6id.large | local NVMe at `/data` |
-| router (`router-N`) | 2 | c6i.large | root only |
+| router (`router-N`) | 3 | c6i.large | root only |
 | loadgen (`loadgen-N`) | 3 | c6i.xlarge (4 vCPU) | 100 GB root (run histories) |
 | monitor | 1 | t3.medium | 40 GB root |
 
 Node N of every shard and coordinator N are in zone N, so losing a zone leaves
-every Raft group with two of its three nodes. Routers and load generators are
-spread over the zones too.
+every Raft group with two of its three nodes. There is one router in each zone,
+and the load generators are spread over the zones too.
 
 Storage and coordinator nodes keep their Raft data on the instance's local NVMe,
 because Raft is fsync-bound and local NVMe syncs much faster than EBS. **Local
@@ -38,7 +38,7 @@ Cross-zone traffic is billed per GB as well, which is small at our rates.
 
 ## Before the first apply
 
-1. **vCPU quota.** The cluster needs 42 vCPUs of standard instances. New
+1. **vCPU quota.** The cluster needs 44 vCPUs of standard instances. New
    accounts often have a lower limit. In the console, Service Quotas → Amazon
    EC2 → "Running On-Demand Standard (A, C, D, H, I, M, R, T, Z) instances",
    region us-east-1 (quotas are per region): request 48. Ours is already 48 there.
@@ -66,8 +66,14 @@ names, e.g. `deploy/aws/push-image.sh --no-build coord-2`. A first boot that
 failed is logged in `/var/log/cloud-init-output.log` on the host.
 
 Each host has: Docker with `ec2-user` in the docker group, passwordless sudo,
-`iptables` and `tc` for the chaos faults, and chronyd synced to the Amazon Time
-Sync Service. Security groups allow everything between the hosts, ssh from
+`iptables` and `tc` for the chaos faults, chronyd synced to the Amazon Time
+Sync Service, and `/opt/seatsafe` owned by `ec2-user` for clusterctl's configs
+(never under `/data`).
+
+loadgen-1 also has the cluster's own campaign key at `/opt/seatsafe/ssh_key`,
+which every host accepts, so a detached campaign never needs one of our personal
+keys. Terraform generates it and keeps it in the local state; ssh is only open
+inside the cluster and from `admin_cidrs`. Security groups allow everything between the hosts, ssh from
 `admin_cidrs`, and Grafana (3000) and Prometheus (9090) on the monitor from
 `admin_cidrs`. `terraform output grafana` prints the Grafana URL.
 
