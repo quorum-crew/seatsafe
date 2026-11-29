@@ -17,6 +17,15 @@
 //	RAFT_CATCHUP_ENTRIES   entries kept before a snapshot for catch-up (default 5000)
 //	GC_RETENTION_MS        how long finished request and txn records are kept
 //	                       for dedup before GC drops them (default 120000, 2 min)
+//	FOLLOWER_READS         true: a follower answers ListAvailable from its own
+//	                       state while it is close to its leader (default false:
+//	                       only the leader answers a browse)
+//	FOLLOWER_READ_MAX_STALENESS_MS  how long ago a follower may last have heard
+//	                       from its leader and still answer (default: the
+//	                       election timeout, RAFT_ELECTION_TICKS x RAFT_TICK_MS)
+//	FOLLOWER_READ_MAX_LAG  apply backlog a follower may have and yet answer:
+//	                       entries it knows are committed and has not applied
+//	                       (default 1000). Not its distance from the leader.
 //	COORDINATOR_PEERS  gRPC addresses of the 2PC coordinator group, e.g.
 //	           coord-1:7000,coord-2:7000,coord-3:7000. The shard leader asks it
 //	           for the decision on a hold that expired without one. Unset:
@@ -100,6 +109,10 @@ func run() error {
 		return err
 	}
 	retention := time.Duration(retentionMS) * time.Millisecond
+	reads, err := followerReadsFromEnv()
+	if err != nil {
+		return err
+	}
 
 	sm := seatsm.New()
 	node, err := raftnode.Start(raftnode.Config{
@@ -118,7 +131,16 @@ func run() error {
 	gs := grpc.NewServer(grpc.MaxRecvMsgSize(transport.MaxMsgSize))
 	tr.Register(gs)
 	transport.NewStatusServer(info.NodeID, uint32(shardID), node, addrs).Register(gs)
-	shard.NewService(node, sm, addrs).Register(gs)
+	reg := metrics.NewRegistry()
+	followerReads := reg.NewCounterVec("seatsafe_follower_reads_total",
+		"Browses that reached this node as a follower with FOLLOWER_READS on, by result: served, or refused (no leader known, not heard from the leader within the bound, too large an apply backlog, not seeded).", "result")
+	for _, r := range shard.FollowerReadResults {
+		followerReads.Init(r)
+	}
+	reads.Count = func(result string) { followerReads.Inc(result) }
+	svc := shard.NewService(node, sm, addrs)
+	svc.SetFollowerReads(reads)
+	svc.Register(gs)
 	lis, err := net.Listen("tcp", getenv("GRPC_ADDR", ":7000"))
 	if err != nil {
 		return err
@@ -132,7 +154,6 @@ func run() error {
 	// HTTP: /healthz (process is up), /readyz (leader known and shard seeded),
 	// /metrics (including Raft role, log positions and, on the leader, follower lag).
 	mux := http.NewServeMux()
-	reg := metrics.NewRegistry()
 	mux.Handle("/", server.Handler(info, raftmetrics.Writer(strconv.FormatUint(shardID, 10), info.NodeID, node, raftmetrics.NamesFromAddrs(addrs)), reg.Write))
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
 		st := node.Status()
@@ -170,8 +191,8 @@ func run() error {
 		log.Printf("storage %s: COORDINATOR_PEERS not set; expired 2PC holds will not be resolved", info.NodeID)
 	}
 
-	log.Printf("storage %s: shard %d, raft id %d, peers %v, raft tick %v, election %d ticks, heartbeat %d ticks, snapshot every %d entries keeping %d, gc retention %v",
-		info.NodeID, shardID, raftID, addrs, timing.tick, timing.election, timing.heartbeat, snapEvery, catchUp, retention)
+	log.Printf("storage %s: shard %d, raft id %d, peers %v, raft tick %v, election %d ticks, heartbeat %d ticks, snapshot every %d entries keeping %d, gc retention %v, %s",
+		info.NodeID, shardID, raftID, addrs, timing.tick, timing.election, timing.heartbeat, snapEvery, catchUp, retention, describeReads(reads, node.ElectionTimeout()))
 	<-ctx.Done()
 
 	log.Printf("storage %s: shutting down", info.NodeID)
@@ -265,6 +286,48 @@ func pipelineFromEnv() (pipeline, error) {
 		return pipeline{}, err
 	}
 	return pipeline{sendFirst: sendFirst, earlyApply: earlyApply}, nil
+}
+
+// followerReadsFromEnv reads FOLLOWER_READS, FOLLOWER_READ_MAX_STALENESS_MS
+// and FOLLOWER_READ_MAX_LAG. Follower reads are off unless FOLLOWER_READS is
+// true; an unset bound is left zero, which the shard service turns into the
+// election timeout and 1000 entries.
+func followerReadsFromEnv() (shard.FollowerReads, error) {
+	on, err := boolEnv("FOLLOWER_READS", false)
+	if err != nil {
+		return shard.FollowerReads{}, err
+	}
+	r := shard.FollowerReads{Enabled: on}
+	if os.Getenv("FOLLOWER_READ_MAX_STALENESS_MS") != "" {
+		ms, err := positiveIntEnv("FOLLOWER_READ_MAX_STALENESS_MS", 0)
+		if err != nil {
+			return shard.FollowerReads{}, err
+		}
+		r.MaxStaleness = time.Duration(ms) * time.Millisecond
+	}
+	if os.Getenv("FOLLOWER_READ_MAX_LAG") != "" {
+		lag, err := positiveIntEnv("FOLLOWER_READ_MAX_LAG", 0)
+		if err != nil {
+			return shard.FollowerReads{}, err
+		}
+		r.MaxLag = uint64(lag)
+	}
+	return r, nil
+}
+
+// describeReads is the follower-read setting for the startup log line.
+func describeReads(r shard.FollowerReads, electionTimeout time.Duration) string {
+	if !r.Enabled {
+		return "follower reads off"
+	}
+	staleness, lag := r.MaxStaleness, r.MaxLag
+	if staleness <= 0 {
+		staleness = electionTimeout
+	}
+	if lag == 0 {
+		lag = shard.DefaultFollowerReadMaxLag
+	}
+	return fmt.Sprintf("follower reads on (leader heard within %v, apply backlog at most %d entries)", staleness, lag)
 }
 
 func boolEnv(key string, def bool) (bool, error) {

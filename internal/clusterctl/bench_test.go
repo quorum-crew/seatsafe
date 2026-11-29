@@ -37,7 +37,7 @@ func TestPresets(t *testing.T) {
 		}
 	}
 	for _, want := range []string{"ramp", "fresh-at-rate", "flash", "users-10k", "cross-shard", "shards", "shards-1", "shards-2", "shards-3",
-		"single-node", "pipeline-ab", "tick", "router-timeout", "az-outage"} {
+		"single-node", "pipeline-ab", "follower-reads", "tick", "router-timeout", "az-outage"} {
 		if _, ok := by[want]; !ok {
 			t.Fatalf("no preset %q in %v", want, names)
 		}

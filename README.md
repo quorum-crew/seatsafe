@@ -172,6 +172,46 @@ generator hosts with one merged result and one audit, and runs chaos campaigns (
 zone outage) with the audit and the bookings verdict per run. [docs/aws.md](docs/aws.md) has the contract
 with whoever provisions the machines, the runbook, the costs, and how to try all of it on one machine.
 
+## Follower reads for browsing
+
+`ListAvailableSeats` may be a little stale: the booking that follows it is always checked by the
+shard's leader. So a browse does not have to load the leader. Two switches, both `false` unless
+set, and both set to `true` in `docker-compose.yml` and in what `clusterctl gen` writes:
+
+- `ROUTER_FOLLOWER_READS` (router): each shard's part of a browse goes to the shard's three nodes
+  in turn, with the shard attempt timeout, instead of to its leader. If that node fails or
+  refuses, the router asks the leader, once. Bookings and cross-shard orders never take this path.
+- `FOLLOWER_READS` (storage): a follower answers a browse from its own state while all of these
+  hold, and otherwise refuses with the leader's address, as it does for a booking:
+  - it knows a leader;
+  - it heard from that leader within `FOLLOWER_READ_MAX_STALENESS_MS` (default: the election
+    timeout, `RAFT_ELECTION_TICKS` x `RAFT_TICK_MS`, 250 ms);
+  - its apply backlog is at most `FOLLOWER_READ_MAX_LAG` (default 1000): entries it knows are
+    committed and has not applied yet;
+  - the shard is seeded.
+
+The time rule is what bounds staleness: a follower that is cut off from its leader stops
+answering within the staleness bound, instead of answering out of a state that only gets older.
+The lag rule bounds the follower's own backlog and nothing more. It is **not** "at most 1000
+entries behind the leader": a leader only tells a follower a commit index the follower already
+has, so one that is still catching up after a restart, or whose acknowledgements are lost (a
+one-way partition), keeps hearing from its leader with no backlog and answers from older state
+until it has caught up. Fine for browsing; the booking is decided by the leader.
+
+With `FOLLOWER_READS` off only the leader answers a browse. With the router's switch on and the
+storage nodes' off, every follower refuses and two browses in three cost one extra call (the
+fallback) for nothing, so turn them on and off together. A follower that hangs without closing
+its connections (a paused process) costs its share of browses the full shard attempt timeout,
+500 ms, before the fallback: browse p99 shows it during a pause fault.
+
+Metrics: `seatsafe_router_browse_total{source="follower|leader|fallback"}` on the router, one per
+shard call, and `seatsafe_follower_reads_total{result="served|refused_no_leader|refused_stale|refused_lag|refused_unseeded"}`
+on every storage node. For an A/B on one build, turn both off with one variable:
+
+```bash
+FOLLOWER_READS=false docker compose up -d
+```
+
 ## Layout
 
 - `cmd/router`, `cmd/storage`, `cmd/coordinator`: entry points for each node type

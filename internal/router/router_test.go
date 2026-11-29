@@ -41,6 +41,12 @@ type env struct {
 
 func newEnv(t testing.TB, ds fakecluster.Dataset) *env {
 	t.Helper()
+	return newEnvWith(t, ds, router.Config{})
+}
+
+// newEnvWith is newEnv with the given router settings.
+func newEnvWith(t testing.TB, ds fakecluster.Dataset, cfg router.Config) *env {
+	t.Helper()
 	sm, seeds, err := ds.Build()
 	if err != nil {
 		t.Fatal(err)
@@ -50,7 +56,8 @@ func newEnv(t testing.TB, ds fakecluster.Dataset) *env {
 		t.Fatal(err)
 	}
 	t.Cleanup(c.Close)
-	rt, err := router.New(sm, router.Config{Group: groupclient.Config{DialOptions: c.DialOptions()}}, metrics.NewRegistry())
+	cfg.Group.DialOptions = c.DialOptions()
+	rt, err := router.New(sm, cfg, metrics.NewRegistry())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -349,10 +356,16 @@ func TestListAvailableSeats(t *testing.T) {
 		t.Fatalf("list metrics not recorded: cross %v single %v", e.router.Metrics.Requests.Value("ListAvailableSeats", "OK", "cross"), e.router.Metrics.Requests.Value("ListAvailableSeats", "OK", "single"))
 	}
 
-	// Reads may be served by any replica, so they keep working during an election.
+	// A browse needs the shard's leader, as a booking does: during an
+	// election it waits for the new one.
 	e.cluster.Shards[1].SetNoLeader()
-	if got := list("evt-flash", ""); len(got.Sections) != 6 {
-		t.Fatalf("read during election: %v", got)
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		e.cluster.Shards[1].SetLeader(2)
+	}()
+	start := time.Now()
+	if got := list("evt-flash", ""); len(got.Sections) != 6 || time.Since(start) < 90*time.Millisecond {
+		t.Fatalf("read during an election: %d sections after %v; want 6, once the new leader is there", len(got.Sections), time.Since(start))
 	}
 }
 

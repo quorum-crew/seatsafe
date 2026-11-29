@@ -37,7 +37,13 @@ var tunables = map[string][][2]string{
 	inventory.Storage: {
 		{"RAFT_TICK_MS", "25"}, {"RAFT_ELECTION_TICKS", "10"}, {"RAFT_HEARTBEAT_TICKS", "1"},
 		{"RAFT_SNAPSHOT_ENTRIES", "100000"}, {"RAFT_CATCHUP_ENTRIES", "5000"}, {"GC_RETENTION_MS", "120000"},
-		{"RAFT_LEADER_SEND_FIRST", "true"}, {"RAFT_EARLY_APPLY", "true"}, {"PPROF", "0"},
+		{"RAFT_LEADER_SEND_FIRST", "true"}, {"RAFT_EARLY_APPLY", "true"},
+		// Follower reads for browsing, on: a follower answers a browse while
+		// it heard from its leader within the election timeout and has at
+		// most this many committed entries left to apply. The router's side is
+		// ROUTER_FOLLOWER_READS. Both off for an A/B:
+		// gen -set FOLLOWER_READS=false -set ROUTER_FOLLOWER_READS=false
+		{"FOLLOWER_READS", "true"}, {"FOLLOWER_READ_MAX_LAG", "1000"}, {"PPROF", "0"},
 	},
 	inventory.Coordinator: {
 		{"RAFT_TICK_MS", "25"}, {"RAFT_ELECTION_TICKS", "10"}, {"RAFT_HEARTBEAT_TICKS", "1"},
@@ -45,7 +51,7 @@ var tunables = map[string][][2]string{
 		{"RAFT_LEADER_SEND_FIRST", "true"}, {"RAFT_EARLY_APPLY", "true"}, {"PPROF", "0"},
 	},
 	inventory.Router: {
-		{"ROUTER_SHARD_ATTEMPT_MS", "500"}, {"ROUTER_COORD_ATTEMPT_MS", "1000"}, {"PPROF", "0"},
+		{"ROUTER_SHARD_ATTEMPT_MS", "500"}, {"ROUTER_COORD_ATTEMPT_MS", "1000"}, {"ROUTER_FOLLOWER_READS", "true"}, {"PPROF", "0"},
 	},
 }
 

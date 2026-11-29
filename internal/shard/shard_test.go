@@ -63,11 +63,17 @@ type shard struct {
 	durable bool
 	// snapEvery sets SnapshotEntries on every node (0 = raftnode's default).
 	snapEvery uint64
-	net       *raftnode.Network
-	addrs     map[uint64]string
-	dirs      map[uint64]string
-	nodes     map[uint64]*storageNode
-	lis       map[uint64]net.Listener // bound in startShard, until the node's first start
+	// reads is every node's follower-read setting; counts are the results
+	// each node counted.
+	reads  FollowerReads
+	counts map[uint64]*readCounts
+	// electionTicks sets ElectionTicks on every node (0 = raftnode's default).
+	electionTicks int
+	net           *raftnode.Network
+	addrs         map[uint64]string
+	dirs          map[uint64]string
+	nodes         map[uint64]*storageNode
+	lis           map[uint64]net.Listener // bound in startShard, until the node's first start
 }
 
 var ids = []uint64{1, 2, 3}
@@ -78,8 +84,15 @@ func startShard(t *testing.T, src SeedSource, durable bool) *shard {
 
 func startShardWith(t *testing.T, src SeedSource, durable bool, snapEvery uint64) *shard {
 	t.Helper()
-	c := &shard{t: t, src: src, durable: durable, snapEvery: snapEvery, net: raftnode.NewNetwork(),
-		addrs: map[uint64]string{}, dirs: map[uint64]string{}, nodes: map[uint64]*storageNode{}, lis: map[uint64]net.Listener{}}
+	return startShardFrom(t, &shard{src: src, durable: durable, snapEvery: snapEvery})
+}
+
+// startShardFrom starts the shard c describes (src, durable, snapEvery,
+// reads, electionTicks).
+func startShardFrom(t *testing.T, c *shard) *shard {
+	t.Helper()
+	c.t, c.net = t, raftnode.NewNetwork()
+	c.addrs, c.dirs, c.nodes, c.lis = map[uint64]string{}, map[uint64]string{}, map[uint64]*storageNode{}, map[uint64]net.Listener{}
 	for _, id := range ids {
 		lis, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -106,7 +119,7 @@ func (c *shard) start(id uint64) {
 	c.t.Helper()
 	sm := seatsm.New()
 	cfg := raftnode.Config{ID: id, Peers: ids, SM: Applier{SM: sm}, Transport: c.net,
-		TickInterval: 10 * time.Millisecond, Logger: quiet,
+		TickInterval: 10 * time.Millisecond, ElectionTicks: c.electionTicks, Logger: quiet,
 		SnapshotEntries: c.snapEvery, CatchUpEntries: c.snapEvery / 2}
 	var store *raftstore.Pebble
 	if c.durable {
@@ -128,7 +141,17 @@ func (c *shard) start(id uint64) {
 		lis = c.rebind(c.addrs[id])
 	}
 	gs := grpc.NewServer()
-	NewService(n, sm, c.addrs).Register(gs)
+	svc := NewService(n, sm, c.addrs)
+	reads := c.reads
+	if c.counts == nil {
+		c.counts = map[uint64]*readCounts{}
+	}
+	if c.counts[id] == nil {
+		c.counts[id] = &readCounts{}
+	}
+	reads.Count = c.counts[id].add
+	svc.SetFollowerReads(reads)
+	svc.Register(gs)
 	go gs.Serve(lis)
 	ctx, cancel := context.WithCancel(context.Background())
 	src := c.src

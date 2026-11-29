@@ -70,6 +70,8 @@ RAFT_CATCHUP_ENTRIES=5000
 GC_RETENTION_MS=120000
 RAFT_LEADER_SEND_FIRST=true
 RAFT_EARLY_APPLY=true
+FOLLOWER_READS=true
+FOLLOWER_READ_MAX_LAG=1000
 PPROF=0
 `
 	if got := read(t, dir, "hosts", "shard2-node2", "env"); got != want {
@@ -91,7 +93,7 @@ PPROF=0
 	if got := read(t, dir, "hosts", "coord-3", "env"); got != want {
 		t.Fatalf("coordinator env:\n%s", got)
 	}
-	want = "NODE_ID=router-1\nSHARDMAP=/opt/seatsafe/shardmap.json\nROUTER_SHARD_ATTEMPT_MS=250\nROUTER_COORD_ATTEMPT_MS=1000\nPPROF=1\n"
+	want = "NODE_ID=router-1\nSHARDMAP=/opt/seatsafe/shardmap.json\nROUTER_SHARD_ATTEMPT_MS=250\nROUTER_COORD_ATTEMPT_MS=1000\nROUTER_FOLLOWER_READS=true\nPPROF=1\n"
 	if got := read(t, dir, "hosts", "router-1", "env"); got != want {
 		t.Fatalf("router env:\n%s", got)
 	}

@@ -13,7 +13,15 @@ service ShardService {
   // One Raft entry, so multi-seat orders on one shard are atomic without 2PC.
   rpc Book(ShardBookRequest) returns (BookSeatsResponse);
 
-  // Read path. Any replica may answer; results may be slightly stale.
+  // Read path; results may be stale. The leader answers. A follower answers
+  // only with FOLLOWER_READS on and while it knows a leader, heard from it
+  // within the staleness bound, and has applied all but the lag bound of the
+  // entries it knows are committed. The time rule bounds staleness; the lag
+  // rule bounds only the follower's own apply backlog, not its distance from
+  // the leader, so a follower that is still catching up can answer from
+  // older state. Otherwise it returns FAILED_PRECONDITION with the leader's
+  // address in the seatsafe-leader trailer, or UNAVAILABLE when it knows no
+  // leader, as it does for a write.
   rpc ListAvailable(ListAvailableSeatsRequest) returns (ListAvailableSeatsResponse);
 }
 

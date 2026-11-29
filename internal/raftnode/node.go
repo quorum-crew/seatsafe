@@ -148,6 +148,19 @@ type Status struct {
 	// Ready that first named it. Zero when no leader is known. Chaos runs
 	// read it to time a failover without polling.
 	LeaderSince time.Time
+	// LeaderHeard is when this node last received a message from its
+	// current leader. Zero when no leader is known, on the leader itself,
+	// and until the first message after the node learned of the leader. A
+	// leader sends a heartbeat every HeartbeatTicks, so a follower that has
+	// not heard for an election timeout may be cut off, and its state may
+	// be behind by more than it can tell. Follower reads check it.
+	//
+	// It carries the monotonic clock's reading: time.Since(LeaderHeard),
+	// or now.Sub(LeaderHeard) with a now from time.Now, is the time that
+	// really passed, whatever was done to the wall clock meanwhile. Do not
+	// send it anywhere or compare it across nodes; PrevLeaderHeard and
+	// LeaderSince are the wall-clock stamps for that.
+	LeaderHeard time.Time
 	// PrevLeaderHeard is when this node last received a message from its
 	// previous leader, before it lost or replaced it. With a heartbeat
 	// every tick, it is when that leader went away, to within a tick: a
@@ -211,8 +224,16 @@ type Node struct {
 	loopLead    uint64
 	sinceLead   atomic.Uint64
 	leaderSince atomic.Int64
+	// started is when the node was started, with the monotonic clock's
+	// reading. heardMono is when Step last got a message from the current
+	// leader, as nanoseconds after started (0 = not yet): a time on the
+	// monotonic clock, for Status.LeaderHeard and the staleness check of
+	// follower reads, which a step of the wall clock must not fool.
+	started   time.Time
+	heardMono atomic.Int64
 	// stepLead is loopLead for Step to read; heard is when Step last got a
-	// message from it, and prevHeard what heard was when the loop moved
+	// message from it on the wall clock (other nodes' stamps are compared
+	// with it), and prevHeard what heard was when the loop moved
 	// off that leader (UnixNano, 0 = never).
 	stepLead  atomic.Uint64
 	heard     atomic.Int64
@@ -276,6 +297,7 @@ func Start(cfg Config) (*Node, error) {
 		log:     cfg.Logger,
 		storage: storage,
 		waiters: make(map[uint64]waiter),
+		started: time.Now(),
 		stop:    make(chan struct{}),
 		done:    make(chan struct{}),
 	}
@@ -748,6 +770,7 @@ func (n *Node) noteLeader(lead uint64, now time.Time) {
 	n.leaderSince.Store(now.UnixNano())
 	n.sinceLead.Store(lead)
 	n.heard.Store(0)
+	n.heardMono.Store(0)
 	n.stepLead.Store(lead)
 }
 
@@ -841,7 +864,9 @@ func (n *Node) propose(ctx context.Context, data []byte, checkLeader bool) (any,
 // Step feeds a message received from a peer into Raft.
 func (n *Node) Step(ctx context.Context, m raftpb.Message) error {
 	if m.From != raft.None && m.From == n.stepLead.Load() {
-		n.heard.Store(time.Now().UnixNano())
+		now := time.Now()
+		n.heard.Store(now.UnixNano())
+		n.heardMono.Store(max(1, int64(now.Sub(n.started))))
 	}
 	return n.raft.Step(ctx, m)
 }
@@ -856,6 +881,13 @@ func (n *Node) ReportSnapshot(id uint64, ok bool) {
 		status = raft.SnapshotFailure
 	}
 	n.raft.ReportSnapshot(id, status)
+}
+
+// ElectionTimeout is the shortest time a follower waits without hearing
+// from its leader before it starts an election: ElectionTicks ticks. (Raft
+// randomizes each node's timeout between one and two times this.)
+func (n *Node) ElectionTimeout() time.Duration {
+	return time.Duration(n.cfg.ElectionTicks) * n.cfg.TickInterval
 }
 
 // Status returns the node's current view of the group.
@@ -873,6 +905,10 @@ func (n *Node) Status() Status {
 	// only for the leader it belongs to.
 	if ns := n.leaderSince.Load(); out.Leader != raft.None && n.sinceLead.Load() == out.Leader {
 		out.LeaderSince = time.Unix(0, ns)
+		if d := n.heardMono.Load(); d != 0 && out.Leader != n.cfg.ID {
+			// Add keeps started's monotonic reading.
+			out.LeaderHeard = n.started.Add(time.Duration(d))
+		}
 	}
 	if ns := n.prevHeard.Load(); ns != 0 {
 		out.PrevLeaderHeard = time.Unix(0, ns)

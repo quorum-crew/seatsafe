@@ -3,6 +3,7 @@ package raftnode
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -368,4 +369,125 @@ func TestLeaderSinceTimesTheFailover(t *testing.T) {
 		}
 	}
 	c.net.Heal()
+}
+
+// LeaderHeard is when a follower last got a message from its current
+// leader. With a heartbeat every tick it stays fresh on a connected
+// follower, stops moving on one that is cut off, and is zero on the leader.
+func TestLeaderHeardStopsWhenCutOff(t *testing.T) {
+	c := newCluster(t, 3)
+	lead := c.waitLeader()
+	if h := c.nodes[lead].Status().LeaderHeard; !h.IsZero() {
+		t.Fatalf("the leader reports hearing from its leader at %v", h)
+	}
+	if got := c.nodes[lead].ElectionTimeout(); got != 100*time.Millisecond {
+		t.Fatalf("ElectionTimeout = %v, want 10 ticks of 10ms", got)
+	}
+	follower := lead%3 + 1
+	n := c.nodes[follower]
+	fresh := func() time.Time {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			st := n.Status()
+			if st.Leader == lead && time.Since(st.LeaderHeard) < 80*time.Millisecond {
+				return st.LeaderHeard
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("follower %d of leader %d last heard from it at %v", follower, lead, st.LeaderHeard)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	first := fresh()
+	time.Sleep(30 * time.Millisecond) // three heartbeats
+	if second := fresh(); !second.After(first) {
+		t.Fatalf("LeaderHeard did not move on a connected follower: %v then %v", first, second)
+	}
+
+	c.net.Isolate(follower)
+	cut := time.Now()
+	time.Sleep(50 * time.Millisecond)
+	st := n.Status()
+	if st.Leader == lead {
+		// A message already on its way may still land just after the cut.
+		if st.LeaderHeard.After(cut.Add(20 * time.Millisecond)) {
+			t.Fatalf("cut-off follower heard from its leader at %v, %v after the cut", st.LeaderHeard, st.LeaderHeard.Sub(cut))
+		}
+		if st.LeaderHeard.IsZero() {
+			t.Fatal("cut-off follower that still names its leader reports no LeaderHeard")
+		}
+	}
+	// Once it has given up on the leader there is nothing to report.
+	deadline := time.Now().Add(5 * time.Second)
+	for n.Status().Leader != raft.None {
+		if time.Now().After(deadline) {
+			t.Fatal("cut-off follower never gave up on its leader")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if h := n.Status().LeaderHeard; !h.IsZero() {
+		t.Fatalf("follower with no leader reports LeaderHeard %v", h)
+	}
+}
+
+// LeaderHeard is a time on the monotonic clock: the staleness of a follower
+// read is measured against it, and a wall clock that is stepped back must
+// not make a follower that is cut off look fresh. A time rebuilt from Unix
+// nanoseconds has no monotonic reading; this one has, so time.Since is the
+// time that really passed. The wall-clock stamps that other nodes' are
+// compared with stay as they were.
+func TestLeaderHeardIsMonotonic(t *testing.T) {
+	c := newCluster(t, 3)
+	lead := c.waitLeader()
+	n := c.nodes[lead%3+1]
+	var st Status
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		st = n.Status()
+		if st.Leader == lead && !st.LeaderHeard.IsZero() {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("follower never reported LeaderHeard: %+v", st)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	// time.Time prints its monotonic reading as "m=+1.5" when it has one.
+	if s := st.LeaderHeard.String(); !strings.Contains(s, " m=") {
+		t.Fatalf("LeaderHeard %q has no monotonic clock reading", s)
+	}
+	// Stripping it (Round(0)) is what rebuilding the time from Unix
+	// nanoseconds did: the result is the same instant on the wall clock.
+	if wall := st.LeaderHeard.Round(0); strings.Contains(wall.String(), " m=") || !wall.Equal(st.LeaderHeard) {
+		t.Fatalf("wall-clock form %q of %q", wall, st.LeaderHeard)
+	}
+	if since := time.Since(st.LeaderHeard); since < 0 || since > 2*time.Second {
+		t.Fatalf("time since LeaderHeard: %v", since)
+	}
+	// It is measured from the node's start, on that clock.
+	if d := st.LeaderHeard.Sub(n.started); d <= 0 {
+		t.Fatalf("LeaderHeard is %v after the node's start", d)
+	}
+
+	// The stamps for comparing across nodes are wall-clock times, as before.
+	c.net.Isolate(lead)
+	next := c.waitLeader(lead)
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		st = c.nodes[next].Status()
+		if !st.PrevLeaderHeard.IsZero() || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	for id, node := range c.nodes {
+		if id == lead {
+			continue
+		}
+		s := node.Status()
+		if strings.Contains(s.PrevLeaderHeard.String(), " m=") || strings.Contains(s.LeaderSince.String(), " m=") {
+			t.Fatalf("node %d: PrevLeaderHeard %q and LeaderSince %q should be wall-clock stamps", id, s.PrevLeaderHeard, s.LeaderSince)
+		}
+	}
 }
