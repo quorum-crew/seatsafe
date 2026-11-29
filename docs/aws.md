@@ -203,7 +203,14 @@ cd deploy/aws/terraform && terraform destroy  # when it has printed its last sum
 - It starts with `campaign-status`. `RUNNING`: it says how many runs are left and when they should be done, and stops; nothing was touched. `FINISHED`: it fetches the campaign into `results/aws/campaign/1`, makes the same checks as for the 3-run one, and goes on with step c. `DIED` (the process is gone with runs missing): it fetches what there is and stops, with the command that carries the campaign on from where it stopped.
 - Steps c to g then run in order, about 4 h 40 min.
 
-Other ways to run it: `-only <step>`, `-from <step>` (that step and the later ones again; the old results are kept aside as `<step>.old-<time>`; a campaign is never started over, only resumed), `-optional` (also the tick step), `-campaign-runs N` (default 500), `-rate N` (instead of 80% of the ramp's result), `-seats N` (default 1,000,000), `-quick` (a rehearsal: 10 s runs, one repeat, a campaign of 3 runs).
+Other ways to run it: `-skip-disk-check` (a local rehearsal only, see below), `-only <step>`, `-from <step>` (that step and the later ones again; the old results are kept aside as `<step>.old-<time>`; a campaign is never started over, only resumed), `-optional` (also the tick step), `-campaign-runs N` (default 500), `-rate N` (instead of 80% of the ramp's result), `-seats N` (default 1,000,000), `-quick` (a rehearsal: 10 s runs, one repeat, a campaign of 3 runs).
+
+**Every start begins with a look at the hosts**, over ssh, before anything is changed (also on Monday: it is what catches an instance that was stopped and started overnight):
+
+- On every storage and coordinator host, `mountpoint -q /data` must succeed, `findmnt -no SOURCE /data` must name an NVMe device, and `df` must show about the instance store's size (118 GB for a c6id.large, within 20%; `DATA_SIZE_GB` for another type). An instance that was stopped and started has no filesystem there, and Raft would write to the root disk.
+- On every load generator, `chronyd` must be active: the history check is widened by the clock error it reports. Each one's offset and root dispersion are printed.
+- If a host fails, the script names it and stops. Nothing on the cluster has been touched at that point. Replace the instance (`terraform apply -replace='aws_instance.host["<name>"]'`) and `clusterctl reset`.
+- `-skip-disk-check` skips these checks. It is for a rehearsal on one machine, where there is neither NVMe nor chronyd, and for nothing else.
 
 **The campaign and the other steps cannot share the cluster.** A campaign kills nodes and wipes every `/data` every 5 runs; a benchmark resets the cluster before every run. Run together, both are worthless. Every step but the campaign's own asks `campaign-status` first and refuses to start while it says `RUNNING` (or cannot be asked).
 
@@ -253,7 +260,7 @@ Notes on single steps:
 
 ### Rehearsal
 
-`scripts/aws-day.sh -quick -optional -inventory deploy/aws/inventory.local.yaml -dir results/local/gen -out results/aws-quick` runs every step on one machine in under an hour. Detaching is the one thing it cannot rehearse: a local inventory has no ssh, so both campaigns run attended there, with the same checks afterwards. The copy, fetch and status code was run against a real sshd (`TestSSHAgainstARealHost`), and `clusterctl -dry-run campaign -detach` prints what the real one does; the 3-run campaign of the smoke step is the first whole detached campaign.
+`scripts/aws-day.sh -quick -optional -skip-disk-check -inventory deploy/aws/inventory.local.yaml -dir results/local/gen -out results/aws-quick` runs every step on one machine in under an hour. Detaching is the one thing it cannot rehearse: a local inventory has no ssh, so both campaigns run attended there, with the same checks afterwards. The copy, fetch and status code was run against a real sshd (`TestSSHAgainstARealHost`), and `clusterctl -dry-run campaign -detach` prints what the real one does; the 3-run campaign of the smoke step is the first whole detached campaign.
 
 ## Trying it locally
 

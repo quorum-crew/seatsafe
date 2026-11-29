@@ -8,7 +8,8 @@
 #   scripts/aws-day.sh -campaign-runs 300    # a shorter campaign, if it is late
 #   scripts/aws-day.sh -from faults          # do "faults" and everything after it again
 #   scripts/aws-day.sh -only smoke           # one step
-#   scripts/aws-day.sh -quick -inventory deploy/aws/inventory.local.yaml -dir results/local/gen -out results/aws-quick
+#   scripts/aws-day.sh -skip-disk-check ...  # a local rehearsal only: no NVMe and no chronyd to check
+#   scripts/aws-day.sh -quick -skip-disk-check -inventory deploy/aws/inventory.local.yaml -dir results/local/gen -out results/aws-quick
 #
 # Steps, most important first:
 #
@@ -48,6 +49,14 @@
 # ends: clusterctl fetches each run's files from the load generators itself,
 # and a detached campaign is fetched when it has finished.
 #
+# Every start begins with a look at the hosts, before anything is changed:
+# on every storage and coordinator host /data must be a mount of its own, on
+# an NVMe device of about the instance store's size (an instance that was
+# stopped and started comes back without it, and Raft would write to the
+# root disk), and on every load generator chronyd must be running (the
+# history check is widened by its clock error). A host that fails stops the
+# script with its name, and the cluster is not touched.
+#
 # A run that fails its audit or its bookings verdict stops the day at once.
 # Settings a step changes are put back when it ends, also when it fails.
 #
@@ -66,6 +75,7 @@ ONLY=""
 OPTIONAL=0
 CAMPAIGN_RUNS=""                     # -campaign-runs; default 500 (3 with -quick)
 COPY_KEY=0
+SKIP_DISK_CHECK=0
 RATE=""                              # fixed-rate steps; default: 80% of the ramp's result
 SEATS=${SEATS:-}                     # dataset size; default 1,000,000 (69,200 with -quick)
 SEED=${SEED:-20261130}
@@ -75,8 +85,10 @@ CAMPAIGN_NAME=${CAMPAIGN_NAME:-day}
 SMOKE_CAMPAIGN_RUNS=3                # the detached campaign that ends the smoke step
 SMOKE_WAIT=${SMOKE_WAIT:-30}         # seconds between looks at it
 SECONDS_PER_RUN=${SECONDS_PER_RUN:-100} # of a campaign run, for the estimate of when it ends
+DATA_SIZE_GB=${DATA_SIZE_GB:-118}    # the instance store of a c6id.large; /data must be within 20% of it
+SSH_CMD=${SSH_CMD:-ssh}              # the ssh program of the host checks
 
-usage() { sed -n '2,57p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,66p' "$0" | sed 's/^# \{0,1\}//'; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -89,6 +101,7 @@ while [ $# -gt 0 ]; do
     -optional) OPTIONAL=1; shift ;;
     -campaign-runs) CAMPAIGN_RUNS=$2; shift 2 ;;
     -copy-key) COPY_KEY=1; shift ;;
+    -skip-disk-check) SKIP_DISK_CHECK=1; shift ;;
     -rate) RATE=$2; shift 2 ;;
     -seats) SEATS=$2; shift 2 ;;
     -h | -help | --help) usage; exit 0 ;;
@@ -179,6 +192,83 @@ stop_day() { # a run failed: say so, loudly, and end the day
   loud "STOPPED: $1" "${@:2}" "Nothing after this step was run. The results so far are in $OUT." \
     "Look at the run's directory before going on; start again with: scripts/aws-day.sh -from <step>"
   exit 1
+}
+
+# on_host <address> <command>: run a command on a host of the inventory, the
+# way clusterctl reaches it: over ssh, or on this machine for a local inventory.
+on_host() {
+  if [ "$LOCAL" = 1 ]; then
+    sh -c "$2" </dev/null
+  else
+    "$SSH_CMD" -i "$SSH_KEY" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o LogLevel=ERROR \
+      "$SSH_USER@$1" -- "$2" </dev/null
+  fi
+}
+
+# host_checks: before anything is changed, on every start. /data on every
+# storage and coordinator host is the instance's own NVMe, mounted; chronyd
+# runs on every load generator. Nothing is written anywhere.
+host_checks() {
+  local name addr out src size low high bad=() nodes=() gens=() line
+  if [ "$SKIP_DISK_CHECK" = 1 ]; then
+    echo "host checks SKIPPED (-skip-disk-check): /data and chronyd were not looked at. Only right for a local rehearsal."
+    return 0
+  fi
+  if [ -z "$PY" ]; then
+    loud "The host checks need python3 to read the inventory, and it is not on this machine." \
+      "Nothing was done. Install it, or (for a local rehearsal only) pass -skip-disk-check."
+    exit 1
+  fi
+  SSH_USER=$(py inventory-key "$INVENTORY" ssh_user)
+  SSH_KEY=$(py inventory-key "$INVENTORY" ssh_key)
+  SSH_KEY=${SSH_KEY/#\~/$HOME}
+  while IFS= read -r line; do nodes+=("$line"); done < <(py hosts "$INVENTORY" storage coordinator)
+  while IFS= read -r line; do gens+=("$line"); done < <(py hosts "$INVENTORY" loadgen)
+  low=$((DATA_SIZE_GB * 8 / 10))
+  high=$((DATA_SIZE_GB * 12 / 10))
+
+  say "host checks: /data on ${#nodes[@]} storage and coordinator host(s), chronyd on ${#gens[@]} load generator(s)"
+  for line in ${nodes[@]+"${nodes[@]}"}; do
+    name=${line%% *}
+    addr=${line#* }
+    if ! out=$(on_host "$addr" 'mountpoint -q /data && findmnt -no SOURCE /data && df -B1 --output=size /data | tail -n 1' 2>&1); then
+      bad+=("$name: /data is not a mount point of its own, or the host could not be asked: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-120)")
+      continue
+    fi
+    src=$(printf '%s\n' "$out" | sed -n '1p' | tr -d '[:space:]')
+    size=$(printf '%s\n' "$out" | sed -n '2p' | tr -d '[:space:]')
+    case "$size" in '' | *[!0-9]*) size=0 ;; esac
+    size=$((size / 1000000000))
+    case "$src" in
+      /dev/nvme*) ;;
+      *)
+        bad+=("$name: /data is on '$src', not on an NVMe device")
+        continue
+        ;;
+    esac
+    if [ "$size" -lt "$low" ] || [ "$size" -gt "$high" ]; then
+      bad+=("$name: /data on $src is $size GB, not about $DATA_SIZE_GB GB (the instance store; DATA_SIZE_GB): the wrong disk?")
+      continue
+    fi
+    echo "  $name: /data on $src, $size GB"
+  done
+  for line in ${gens[@]+"${gens[@]}"}; do
+    name=${line%% *}
+    addr=${line#* }
+    if ! out=$(on_host "$addr" 'systemctl is-active chronyd >/dev/null && chronyc tracking' 2>&1); then
+      bad+=("$name: chronyd is not active (the history check is widened by its clock error): $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-120)")
+      continue
+    fi
+    echo "  $name: chronyd active, offset $(printf '%s\n' "$out" | sed -n 's/^System time *: *//p'), root dispersion $(printf '%s\n' "$out" | sed -n 's/^Root dispersion *: *//p')"
+  done
+  if [ "${#bad[@]}" -gt 0 ]; then
+    loud "HOST CHECK FAILED on ${#bad[@]} host(s). The cluster was not touched." "${bad[@]}" \
+      "An instance that was stopped and started has lost its NVMe: replace it" \
+      "(terraform apply -replace='aws_instance.host[\"<name>\"]'), then clusterctl reset." \
+      "A local rehearsal has neither NVMe nor chronyd: pass -skip-disk-check there, and only there."
+    exit 1
+  fi
+  echo "host checks passed"
 }
 
 BASE_GEN=()
@@ -545,6 +635,7 @@ if [ -z "$PY" ]; then
 fi
 
 echo "inventory $INVENTORY, results in $OUT, $REPEATS repeat(s) of $DURATION, seed $SEED; steps: ${STEPS[*]}"
+host_checks
 CAMPAIGN_PENDING=0
 # A start after the campaign was detached begins with how it is doing. While
 # it runs, that is all: nothing on the cluster is touched.

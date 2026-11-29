@@ -3,6 +3,8 @@
 
   aws_day_summary.py check <dir>       exit 3 if a run under <dir> did not pass its audit or bookings check
   aws_day_summary.py campaign-check <dir>  exit 3 if a fault run has no client failover, or the results are nested
+  aws_day_summary.py hosts <inventory> <role>...   the name and address of every host with one of the roles
+  aws_day_summary.py inventory-key <inventory> <key>   a top-level key of the inventory (ssh_user, ssh_key)
   aws_day_summary.py ramp-max <dir>    the median max sustainable rate of the ramp runs under <dir>
   aws_day_summary.py coord <dir>       attempt_timeout retries and replayed first answers of the runs under <dir>
   aws_day_summary.py summary <dir>     one table across every step under <dir>, as Markdown
@@ -126,6 +128,41 @@ def cmd_campaign_check(root):
     if not bad:
         print("%d run(s), %d of them leader faults, each with a client failover; nothing nested under %s" % (len(runs), faults, root))
     return 3 if bad else 0
+
+
+def inventory_hosts(path):
+    """The hosts of an inventory, without a YAML library: they are written
+    one per line, as - {name: ..., role: ..., public_ip: ...}."""
+    hosts = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            m = re.match(r"\s*-\s*\{(.*)\}\s*(#.*)?$", line)
+            if not m:
+                continue
+            host = {}
+            for part in m.group(1).split(","):
+                k, _, v = part.partition(":")
+                host[k.strip()] = v.strip().strip("\"'")
+            hosts.append(host)
+    return hosts
+
+
+def cmd_hosts(path, roles):
+    for h in inventory_hosts(path):
+        if h.get("role") in roles:
+            print("%s %s" % (h.get("name"), h.get("public_ip") or h.get("private_ip") or h.get("name")))
+    return 0
+
+
+def cmd_inventory_key(path, key):
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            m = re.match(r"%s:\s*(.*?)\s*(#.*)?$" % re.escape(key), line)
+            if m:
+                print(m.group(1).strip("\"'"))
+                return 0
+    print("")
+    return 0
 
 
 def cmd_ramp_max(root):
@@ -289,7 +326,15 @@ def hms(secs):
 
 
 def main(argv):
+    # Plain newlines, also from a Python on Windows: the shell that reads
+    # this would otherwise get a carriage return on the end of every value.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(newline=chr(10))
     cmds = {"check": cmd_check, "campaign-check": cmd_campaign_check, "ramp-max": cmd_ramp_max, "coord": cmd_coord, "summary": cmd_summary}
+    if len(argv) >= 4 and argv[1] == "hosts":
+        return cmd_hosts(argv[2], argv[3:])
+    if len(argv) == 4 and argv[1] == "inventory-key":
+        return cmd_inventory_key(argv[2], argv[3])
     if len(argv) != 3 or argv[1] not in cmds:
         print(__doc__, file=sys.stderr)
         return 2
