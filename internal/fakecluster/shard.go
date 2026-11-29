@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
@@ -115,7 +116,14 @@ type FakeGroup struct {
 	clock   func() time.Time
 	applyMu sync.Mutex
 	index   uint64
+
+	followerReads atomic.Bool
 }
+
+// SetFollowerReads turns follower reads on or off for every node of the
+// group, as FOLLOWER_READS does on a storage node: on, a follower answers
+// ListAvailable (unless SetRefuseReads); off, it points to the leader.
+func (g *FakeGroup) SetFollowerReads(on bool) { g.followerReads.Store(on) }
 
 // NewFakeGroup builds a shard group whose nodes have the given addresses.
 // Node 0 starts as leader.
@@ -158,14 +166,36 @@ type FakeNode struct {
 	group *FakeGroup
 	idx   int
 	Addr  string
+
+	down        atomic.Bool
+	refuseReads atomic.Bool
+	lists       atomic.Int64
+	books       atomic.Int64
 }
+
+// SetDown makes every call to the node fail with UNAVAILABLE, as a node
+// that cannot be reached does.
+func (n *FakeNode) SetDown(down bool) { n.down.Store(down) }
+
+// SetRefuseReads makes the node refuse ListAvailable as a follower even
+// with follower reads on: a follower that is cut off from its leader or too
+// far behind it.
+func (n *FakeNode) SetRefuseReads(refuse bool) { n.refuseReads.Store(refuse) }
+
+// Lists is how many ListAvailable calls reached the node, answered or not.
+func (n *FakeNode) Lists() int64 { return n.lists.Load() }
+
+// Books is how many Book calls reached the node, answered or not.
+func (n *FakeNode) Books() int64 { return n.books.Load() }
+
+var errDown = status.Error(codes.Unavailable, "fakecluster: node is down")
 
 // Register adds the node's ShardService, ParticipantService and NodeService
 // to s.
 func (n *FakeNode) Register(s grpc.ServiceRegistrar) {
 	seatsafev1.RegisterShardServiceServer(s, shardService{n: n})
 	seatsafev1.RegisterParticipantServiceServer(s, participantService{n: n})
-	seatsafev1.RegisterNodeServiceServer(s, nodeService{status: func() *seatsafev1.NodeStatus {
+	seatsafev1.RegisterNodeServiceServer(s, nodeService{down: &n.down, status: func() *seatsafev1.NodeStatus {
 		return n.group.status(n.idx, nodeID(n.Addr), n.group.Machine.AppliedIndex())
 	}})
 }
@@ -176,6 +206,10 @@ type shardService struct {
 }
 
 func (s shardService) Book(ctx context.Context, req *seatsafev1.ShardBookRequest) (*seatsafev1.BookSeatsResponse, error) {
+	if s.n.down.Load() {
+		return nil, errDown
+	}
+	s.n.books.Add(1)
 	if err := s.n.group.checkLeader(ctx, s.n.idx); err != nil {
 		return nil, err
 	}
@@ -185,8 +219,19 @@ func (s shardService) Book(ctx context.Context, req *seatsafev1.ShardBookRequest
 	return r.Book, nil
 }
 
-// ListAvailable is a read: any node answers, even without a leader.
+// ListAvailable is a read. The leader answers it. A follower answers only
+// with follower reads on, a leader in place and SetRefuseReads off; otherwise
+// it answers as for a write (the leader's address, or UNAVAILABLE without a
+// leader), like a storage node.
 func (s shardService) ListAvailable(ctx context.Context, req *seatsafev1.ListAvailableSeatsRequest) (*seatsafev1.ListAvailableSeatsResponse, error) {
+	if s.n.down.Load() {
+		return nil, errDown
+	}
+	s.n.lists.Add(1)
+	g := s.n.group
+	if leader := g.LeaderIndex(); leader != s.n.idx && (leader < 0 || !g.followerReads.Load() || s.n.refuseReads.Load()) {
+		return nil, g.checkLeader(ctx, s.n.idx)
+	}
 	return s.n.group.Machine.ListAvailable(req.GetEventId(), req.GetSectionId()), nil
 }
 
@@ -196,6 +241,9 @@ type participantService struct {
 }
 
 func (s participantService) Prepare(ctx context.Context, req *seatsafev1.PrepareRequest) (*seatsafev1.PrepareResponse, error) {
+	if s.n.down.Load() {
+		return nil, errDown
+	}
 	if err := s.n.group.checkLeader(ctx, s.n.idx); err != nil {
 		return nil, err
 	}
@@ -219,6 +267,9 @@ func (s participantService) Abort(ctx context.Context, req *seatsafev1.DecisionR
 }
 
 func (s participantService) decide(ctx context.Context, cmd *seatsafev1.ShardCommand) (*seatsafev1.DecisionResponse, error) {
+	if s.n.down.Load() {
+		return nil, errDown
+	}
 	if err := s.n.group.checkLeader(ctx, s.n.idx); err != nil {
 		return nil, err
 	}
@@ -231,10 +282,14 @@ func (s participantService) decide(ctx context.Context, cmd *seatsafev1.ShardCom
 
 type nodeService struct {
 	seatsafev1.UnimplementedNodeServiceServer
+	down   *atomic.Bool // nil = never down
 	status func() *seatsafev1.NodeStatus
 }
 
 func (s nodeService) Status(context.Context, *seatsafev1.StatusRequest) (*seatsafev1.NodeStatus, error) {
+	if s.down != nil && s.down.Load() {
+		return nil, errDown
+	}
 	return s.status(), nil
 }
 
