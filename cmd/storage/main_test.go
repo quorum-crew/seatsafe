@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/quorum-crew/seatsafe/internal/seed"
+	"github.com/quorum-crew/seatsafe/internal/shard"
 )
 
 func TestParsePeers(t *testing.T) {
@@ -112,6 +113,39 @@ func TestPipelineFromEnv(t *testing.T) {
 			t.Setenv(bad.key, bad.val)
 			if _, err := pipelineFromEnv(); err == nil || !strings.Contains(err.Error(), bad.key) {
 				t.Fatalf("%s=%q: %v", bad.key, bad.val, err)
+			}
+		})
+	}
+}
+
+func TestFollowerReadsFromEnv(t *testing.T) {
+	// Off unless asked for, with the bounds left to the shard service.
+	if r, err := followerReadsFromEnv(); err != nil || r.Enabled || r.MaxStaleness != 0 || r.MaxLag != 0 {
+		t.Fatalf("defaults: %+v, %v", r, err)
+	}
+	if got := describeReads(shard.FollowerReads{}, 250*time.Millisecond); got != "follower reads off" {
+		t.Fatal(got)
+	}
+	t.Setenv("FOLLOWER_READS", "true")
+	r, err := followerReadsFromEnv()
+	if err != nil || !r.Enabled || r.MaxStaleness != 0 || r.MaxLag != 0 {
+		t.Fatalf("on, default bounds: %+v, %v", r, err)
+	}
+	if got := describeReads(r, 250*time.Millisecond); got != "follower reads on (leader heard within 250ms, at most 1000 entries behind)" {
+		t.Fatal(got)
+	}
+	t.Setenv("FOLLOWER_READ_MAX_STALENESS_MS", "120")
+	t.Setenv("FOLLOWER_READ_MAX_LAG", "50")
+	if r, err := followerReadsFromEnv(); err != nil || !r.Enabled || r.MaxStaleness != 120*time.Millisecond || r.MaxLag != 50 {
+		t.Fatalf("explicit bounds: %+v, %v", r, err)
+	}
+	for _, bad := range []struct{ key, val string }{
+		{"FOLLOWER_READS", "maybe"}, {"FOLLOWER_READ_MAX_STALENESS_MS", "0"}, {"FOLLOWER_READ_MAX_STALENESS_MS", "fast"}, {"FOLLOWER_READ_MAX_LAG", "-1"},
+	} {
+		t.Run(bad.key+"="+bad.val, func(t *testing.T) {
+			t.Setenv(bad.key, bad.val)
+			if _, err := followerReadsFromEnv(); err == nil {
+				t.Fatalf("%s=%s accepted", bad.key, bad.val)
 			}
 		})
 	}
