@@ -39,11 +39,18 @@ x-shard2: &shard2 "shard2-node1:7000,shard2-node2:7000,shard2-node3:7000"
 x-shard3: &shard3 "shard3-node1:7000,shard3-node2:7000,shard3-node3:7000"
 x-coord:  &coord  "coord-1:7000,coord-2:7000,coord-3:7000"
 
+# Follower reads for browsing: the router sends each shard's part of a browse
+# to the shard's nodes in turn (ROUTER_FOLLOWER_READS), and a follower answers
+# while it is close to its leader (FOLLOWER_READS). On by default here; for an
+# A/B run, turn both off with one variable:
+#   FOLLOWER_READS=false docker compose up -d
+x-reads: &reads "${FOLLOWER_READS:-true}"
+
 services:
   router:
     <<: *seatsafe
     command: ["router"]
-    environment: { NODE_ID: router-1 }
+    environment: { NODE_ID: router-1, ROUTER_FOLLOWER_READS: *reads }
     # 8080: health and metrics. BookingService listens on 7000 inside Docker and is
     # published on 17000, because macOS's AirPlay Receiver already holds port 7000.
     # Clients and the load generator on the host use localhost:17000.
@@ -52,17 +59,17 @@ services:
     volumes: ["./deploy/seed:/seed:ro", "./deploy/shardmap.json:/etc/seatsafe/shardmap.json:ro"]
 
   # ---- Shard 1 (Raft group 1). Each node keeps its Raft log in its own volume. ----
-  shard1-node1: { <<: *storage, environment: { NODE_ID: shard1-node1, SHARD_ID: "1", COORDINATOR_PEERS: *coord, PEERS: *shard1 }, volumes: ["./deploy/seed:/seed:ro", "shard1-node1:/data"] }
-  shard1-node2: { <<: *storage, environment: { NODE_ID: shard1-node2, SHARD_ID: "1", COORDINATOR_PEERS: *coord, PEERS: *shard1 }, volumes: ["./deploy/seed:/seed:ro", "shard1-node2:/data"] }
-  shard1-node3: { <<: *storage, environment: { NODE_ID: shard1-node3, SHARD_ID: "1", COORDINATOR_PEERS: *coord, PEERS: *shard1 }, volumes: ["./deploy/seed:/seed:ro", "shard1-node3:/data"] }
+  shard1-node1: { <<: *storage, environment: { NODE_ID: shard1-node1, SHARD_ID: "1", COORDINATOR_PEERS: *coord, PEERS: *shard1, FOLLOWER_READS: *reads }, volumes: ["./deploy/seed:/seed:ro", "shard1-node1:/data"] }
+  shard1-node2: { <<: *storage, environment: { NODE_ID: shard1-node2, SHARD_ID: "1", COORDINATOR_PEERS: *coord, PEERS: *shard1, FOLLOWER_READS: *reads }, volumes: ["./deploy/seed:/seed:ro", "shard1-node2:/data"] }
+  shard1-node3: { <<: *storage, environment: { NODE_ID: shard1-node3, SHARD_ID: "1", COORDINATOR_PEERS: *coord, PEERS: *shard1, FOLLOWER_READS: *reads }, volumes: ["./deploy/seed:/seed:ro", "shard1-node3:/data"] }
   # ---- Shard 2 ----
-  shard2-node1: { <<: *storage, environment: { NODE_ID: shard2-node1, SHARD_ID: "2", COORDINATOR_PEERS: *coord, PEERS: *shard2 }, volumes: ["./deploy/seed:/seed:ro", "shard2-node1:/data"] }
-  shard2-node2: { <<: *storage, environment: { NODE_ID: shard2-node2, SHARD_ID: "2", COORDINATOR_PEERS: *coord, PEERS: *shard2 }, volumes: ["./deploy/seed:/seed:ro", "shard2-node2:/data"] }
-  shard2-node3: { <<: *storage, environment: { NODE_ID: shard2-node3, SHARD_ID: "2", COORDINATOR_PEERS: *coord, PEERS: *shard2 }, volumes: ["./deploy/seed:/seed:ro", "shard2-node3:/data"] }
+  shard2-node1: { <<: *storage, environment: { NODE_ID: shard2-node1, SHARD_ID: "2", COORDINATOR_PEERS: *coord, PEERS: *shard2, FOLLOWER_READS: *reads }, volumes: ["./deploy/seed:/seed:ro", "shard2-node1:/data"] }
+  shard2-node2: { <<: *storage, environment: { NODE_ID: shard2-node2, SHARD_ID: "2", COORDINATOR_PEERS: *coord, PEERS: *shard2, FOLLOWER_READS: *reads }, volumes: ["./deploy/seed:/seed:ro", "shard2-node2:/data"] }
+  shard2-node3: { <<: *storage, environment: { NODE_ID: shard2-node3, SHARD_ID: "2", COORDINATOR_PEERS: *coord, PEERS: *shard2, FOLLOWER_READS: *reads }, volumes: ["./deploy/seed:/seed:ro", "shard2-node3:/data"] }
   # ---- Shard 3 ----
-  shard3-node1: { <<: *storage, environment: { NODE_ID: shard3-node1, SHARD_ID: "3", COORDINATOR_PEERS: *coord, PEERS: *shard3 }, volumes: ["./deploy/seed:/seed:ro", "shard3-node1:/data"] }
-  shard3-node2: { <<: *storage, environment: { NODE_ID: shard3-node2, SHARD_ID: "3", COORDINATOR_PEERS: *coord, PEERS: *shard3 }, volumes: ["./deploy/seed:/seed:ro", "shard3-node2:/data"] }
-  shard3-node3: { <<: *storage, environment: { NODE_ID: shard3-node3, SHARD_ID: "3", COORDINATOR_PEERS: *coord, PEERS: *shard3 }, volumes: ["./deploy/seed:/seed:ro", "shard3-node3:/data"] }
+  shard3-node1: { <<: *storage, environment: { NODE_ID: shard3-node1, SHARD_ID: "3", COORDINATOR_PEERS: *coord, PEERS: *shard3, FOLLOWER_READS: *reads }, volumes: ["./deploy/seed:/seed:ro", "shard3-node1:/data"] }
+  shard3-node2: { <<: *storage, environment: { NODE_ID: shard3-node2, SHARD_ID: "3", COORDINATOR_PEERS: *coord, PEERS: *shard3, FOLLOWER_READS: *reads }, volumes: ["./deploy/seed:/seed:ro", "shard3-node2:/data"] }
+  shard3-node3: { <<: *storage, environment: { NODE_ID: shard3-node3, SHARD_ID: "3", COORDINATOR_PEERS: *coord, PEERS: *shard3, FOLLOWER_READS: *reads }, volumes: ["./deploy/seed:/seed:ro", "shard3-node3:/data"] }
   # ---- 2PC coordinator (Raft group 0). Each node keeps its Raft log in its own
   # volume and reads the shards' addresses from the shard map. ----
   coord-1: { <<: *coordinator, environment: { NODE_ID: coord-1, PEERS: *coord }, volumes: ["./deploy/shardmap.json:/etc/seatsafe/shardmap.json:ro", "coord-1:/data"] }

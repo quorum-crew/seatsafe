@@ -91,6 +91,10 @@ func Presets(o BenchOptions) []Preset {
 			Variants: []Variant{
 				{Name: "pipeline-off", Set: []string{"RAFT_LEADER_SEND_FIRST=false", "RAFT_EARLY_APPLY=false"}, Load: open("fresh")},
 				{Name: "pipeline-on", Set: []string{"RAFT_LEADER_SEND_FIRST=true", "RAFT_EARLY_APPLY=true"}, Load: open("fresh")}}},
+		{Name: "follower-reads", About: "FOLLOWER_READS and ROUTER_FOLLOWER_READS off against on: fresh seats at -rate with as many browses per second from every load generator, alternating", Alternate: true,
+			Variants: []Variant{
+				{Name: "reads-leader", Set: []string{"FOLLOWER_READS=false", "ROUTER_FOLLOWER_READS=false"}, Load: open("fresh", "-browse-rate", rate)},
+				{Name: "reads-follower", Set: []string{"FOLLOWER_READS=true", "ROUTER_FOLLOWER_READS=true"}, Load: open("fresh", "-browse-rate", rate)}}},
 		{Name: "tick", About: "Raft tick of 25 ms against 50 ms: a leader kill on a shard, for the failover, under the flash sale", Alternate: true,
 			Variants: []Variant{
 				{Name: "tick-25", Set: []string{"RAFT_TICK_MS=25"}, Fault: chaos.KillLeader, Target: chaos.TargetShard},
