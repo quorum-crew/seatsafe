@@ -29,6 +29,7 @@ func scrape(src Source, names map[uint64]string) string {
 func TestLeaderOutput(t *testing.T) {
 	out := scrape(fixed{
 		ID: 1, Leader: 1, Term: 4, Role: raft.StateLeader, LastIndex: 120, Commit: 118, Applied: 118,
+		LeaderSince: time.Unix(1763700000, 123456000), PrevLeaderHeard: time.Unix(1763699999, 900000000),
 		Followers: []raftnode.FollowerProgress{
 			{ID: 2, Match: 120, RecentActive: true},
 			{ID: 3, Match: 95, RecentActive: false},
@@ -43,6 +44,8 @@ func TestLeaderOutput(t *testing.T) {
 		`seatsafe_raft_last_index{group="1",node="shard1-node1"} 120`,
 		`seatsafe_raft_commit_index{group="1",node="shard1-node1"} 118`,
 		`seatsafe_raft_applied_index{group="1",node="shard1-node1"} 118`,
+		`seatsafe_raft_leader_since_seconds{group="1",node="shard1-node1"} 1763700000.123456`,
+		`seatsafe_raft_previous_leader_heard_seconds{group="1",node="shard1-node1"} 1763699999.900000`,
 		`seatsafe_raft_follower_match_index{group="1",node="shard1-node1",follower="shard1-node3"} 95`,
 		`seatsafe_raft_follower_lag_entries{group="1",node="shard1-node1",follower="shard1-node2"} 0`,
 		`seatsafe_raft_follower_lag_entries{group="1",node="shard1-node1",follower="shard1-node3"} 25`,
@@ -61,6 +64,9 @@ func TestFollowerOutput(t *testing.T) {
 	}
 	if strings.Contains(out, "seatsafe_raft_follower_") {
 		t.Errorf("follower exported per-follower metrics:\n%s", out)
+	}
+	if !strings.Contains(out, `seatsafe_raft_leader_since_seconds{group="1",node="shard1-node1"} 0`+"\n") {
+		t.Errorf("a status without a leader time should export 0:\n%s", out)
 	}
 }
 

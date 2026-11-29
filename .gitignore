@@ -22,3 +22,6 @@ deploy/aws/terraform/*.tfstate
 deploy/aws/terraform/*.tfstate.*
 deploy/aws/terraform/terraform.tfvars
 deploy/aws/inventory.yaml
+
+# clusterctl: what gen writes from the inventory
+deploy/aws/gen/

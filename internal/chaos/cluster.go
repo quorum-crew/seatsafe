@@ -18,7 +18,6 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -72,6 +71,9 @@ type Cluster struct {
 	Docker  Docker
 	Project string   // compose project name, e.g. seatsafe
 	Files   []string // compose files, e.g. docker-compose.yml
+	// Remote, if set, is the cluster: the hosts of an inventory instead of
+	// the Compose project. Docker, Project and Files are then not used.
+	Remote Remote
 }
 
 // Service names the Compose service of one node of a group: a storage node,
@@ -100,6 +102,9 @@ func (c *Cluster) compose(ctx context.Context, args ...string) (string, error) {
 // Reset wipes the cluster, Raft logs included, and starts it again, waiting
 // until every node is healthy (storage nodes: leader known and seeded).
 func (c *Cluster) Reset(ctx context.Context) error {
+	if c.Remote != nil {
+		return c.Remote.Reset(ctx)
+	}
 	if _, err := c.compose(ctx, "down", "-v", "--remove-orphans"); err != nil {
 		return err
 	}
@@ -111,7 +116,13 @@ func (c *Cluster) Reset(ctx context.Context) error {
 func (c *Cluster) Metrics(ctx context.Context, service string) (map[string]float64, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	out, err := c.Docker.Run(ctx, "exec", c.Container(service), "wget", "-qO-", "http://localhost:8080/metrics")
+	var out string
+	var err error
+	if c.Remote != nil {
+		out, err = c.Remote.Metrics(ctx, service)
+	} else {
+		out, err = c.Docker.Run(ctx, "exec", c.Container(service), "wget", "-qO-", "http://localhost:8080/metrics")
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -220,33 +231,6 @@ func (c *Cluster) WaitHealed(ctx context.Context, timeout time.Duration) (time.D
 		case <-time.After(500 * time.Millisecond):
 		}
 	}
-}
-
-// agreedLeader returns the leader that every node of the shard outside
-// exclude reports, if they all report the same one and it is not excluded;
-// otherwise 0. This is the leader the rest of the group has actually moved
-// to: an isolated or paused old leader may still think it leads.
-func (c *Cluster) agreedLeader(ctx context.Context, shard int, exclude []string) int {
-	leader, seen := 0, 0
-	for _, n := range NodeIDs {
-		svc := Service(shard, n)
-		if slices.Contains(exclude, svc) {
-			continue
-		}
-		m, err := c.Metrics(ctx, svc)
-		if err != nil {
-			return 0
-		}
-		l := int(m["seatsafe_raft_leader_id"])
-		if l == 0 || slices.Contains(exclude, Service(shard, l)) || (leader != 0 && l != leader) {
-			return 0
-		}
-		leader, seen = l, seen+1
-	}
-	if seen == 0 {
-		return 0
-	}
-	return leader
 }
 
 // Terms returns each Raft group's current term (the highest any of its nodes

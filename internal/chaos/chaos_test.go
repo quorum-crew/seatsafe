@@ -165,23 +165,32 @@ func TestWaitHealed(t *testing.T) {
 	}
 }
 
-// agreedLeader ignores what the faulted nodes say: an isolated old leader
+// raftFailover ignores what the faulted nodes say: an isolated old leader
 // still believes it leads.
-func TestAgreedLeader(t *testing.T) {
-	d := &fakeDocker{leader: 2}
-	c := &Cluster{Docker: d, Project: "seatsafe"}
-	if l := c.agreedLeader(context.Background(), 1, nil); l != 2 {
-		t.Fatalf("no faults: leader %d", l)
+func TestRaftFailoverLeader(t *testing.T) {
+	r := &fakeRemote{}
+	c := &Cluster{Remote: r}
+	ctx := context.Background()
+	// A leader learned of long before the fault: not replaced, failover 0.
+	if rf := c.raftFailover(ctx, 1, nil, time.Now()); rf.Leader != 2 || rf.D != 0 || rf.Changed || rf.Err != "" {
+		t.Fatalf("no faults: %+v", rf)
 	}
 	// Node 2 is the faulted one, and the others still name it: no failover yet.
-	if l := c.agreedLeader(context.Background(), 1, []string{"shard1-node2"}); l != 0 {
-		t.Fatalf("faulted leader counted as the new one: %d", l)
+	if rf := c.raftFailover(ctx, 1, []string{"shard1-node2"}, time.Now()); rf.Leader != 0 || rf.D != -1 || rf.Err == "" {
+		t.Fatalf("faulted leader counted as the new one: %+v", rf)
 	}
-	d.leader = 3
-	if l := c.agreedLeader(context.Background(), 1, []string{"shard1-node2"}); l != 3 {
-		t.Fatalf("after failover: leader %d", l)
+	before := time.Now()
+	_ = r.Kill(ctx, []string{"shard1-node2"})
+	rf := c.raftFailover(ctx, 1, []string{"shard1-node2"}, before)
+	// The fake reports the stamps to the microsecond, as the nodes do, and
+	// they come back through a float64: up to 1 µs of truncation and a
+	// quarter more of rounding.
+	if rf.Leader != 3 || !rf.Changed || (rf.D-120*time.Millisecond).Abs() > 2*time.Microsecond || (rf.Heard.Sub(r.faultAt["shard1-node2"])).Abs() > 2*time.Microsecond {
+		t.Fatalf("after failover: %+v", rf)
 	}
-	if !c.caughtUp(context.Background(), 1, 100) || c.caughtUp(context.Background(), 1, 101) {
+	d := &fakeDocker{leader: 2}
+	dc := &Cluster{Docker: d, Project: "seatsafe"}
+	if !dc.caughtUp(ctx, 1, 100) || dc.caughtUp(ctx, 1, 101) {
 		t.Fatal("caughtUp wrong around the applied index")
 	}
 }
@@ -200,13 +209,14 @@ func TestParseKinds(t *testing.T) {
 
 func TestSummarize(t *testing.T) {
 	s := Summarize([]Result{
-		{Run: 1, Kind: KillLeader, Verdict: "PASS", Failover: 2 * time.Second, Recovery: time.Second, Elections: 1, P99: 50 * time.Millisecond, Max: 800 * time.Millisecond},
+		{Run: 1, Kind: KillLeader, Verdict: "PASS", Failover: 2 * time.Second, ClientFailover: 2500 * time.Millisecond, Recovery: time.Second, Elections: 1, P99: 50 * time.Millisecond, Max: 800 * time.Millisecond},
 		{Run: 2, Kind: KillLeader, Verdict: "PASS", Failover: 4 * time.Second, Recovery: 3 * time.Second, Elections: 2, P99: 100 * time.Millisecond, Max: 900 * time.Millisecond},
 		{Run: 3, Kind: KillLeader, Verdict: "FAIL", Fault: "kill-leader shard 1", Reason: "correctness audit failed"},
 		{Run: 4, Kind: PauseLeader, Verdict: "SKIP", Failover: -1, Recovery: -1},
 		{Run: 5, Kind: None, Verdict: "PASS", Failover: -1, Recovery: -1, Elections: 0, P99: 15 * time.Millisecond, Max: 42 * time.Millisecond},
 	})
-	for _, want := range []string{"5 runs: 3 PASS, 1 FAIL, 1 SKIP", "| none | 1 | 1 | 0 | 0 | - | - | - | - | 0.0 | 15 ms | 42 ms |", "| kill-leader | 3 | 2 | 1 | 0 | 4.0 s | 4.0 s | 3.0 s | 3.0 s | 1.5 | 100 ms | 900 ms |", "| pause-leader | 1 | 0 | 0 | 1 | - | - | - | - | - | - | - |", "run 3: kill-leader shard 1: correctness audit failed"} {
+	for _, want := range []string{"5 runs: 3 PASS, 1 FAIL, 1 SKIP", "| none | 1 | 1 | 0 | 0 | - | - | - | - | - | - | 0.0 | 15 ms | 42 ms |", "| kill-leader | 3 | 2 | 1 | 0 | 2500 ms | 2500 ms | 4000 ms | 4000 ms | 3.0 s | 3.0 s | 1.5 | 100 ms | 900 ms |", "| pause-leader | 1 | 0 | 0 | 1 | - | - | - | - | - | - | - | - | - |",
+		"| 1 | kill-leader | - | 2500 / 2000 ms |", "| 2 | kill-leader | - | - / 4000 ms |", "run 3: kill-leader shard 1: correctness audit failed"} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("summary missing %q:\n%s", want, s)
 		}

@@ -157,7 +157,9 @@ const (
 
 func writeRun(t *testing.T, dir, audit, history string) {
 	t.Helper()
-	for name, body := range map[string]string{"audit.json": audit, "history.jsonl": history} {
+	// A load generator always leaves a summary with its start time.
+	summary := fmt.Sprintf(`{"started_unix_ns": %d}`, time.Now().Add(-time.Second).UnixNano())
+	for name, body := range map[string]string{"audit.json": audit, "history.jsonl": history, "summary.json": summary} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -196,7 +198,7 @@ func TestCampaignSurvivesCrashes(t *testing.T) {
 		}
 		return consolePass, nil
 	}
-	cfg := Config{
+	cfg := Config{ShardMap: testShardMap(t),
 		Runs: 9, ResetEvery: 4, Seed: 7, Plan: Mix, HealTimeout: time.Second, Image: "seatsafe:dev", DeployDir: "deploy", Workload: "flash",
 		Rate: 300, Duration: time.Second, CrossShardFrac: 0.2, BrowseRate: 5, Linearizable: true, Out: out, Title: "# test\n\n",
 		MinFreeMem: 3 << 30, MemWait: time.Millisecond,
@@ -330,7 +332,7 @@ func TestCheckTimeoutIsNotAPass(t *testing.T) {
 		return consolePass, nil
 	}
 	out := t.TempDir()
-	results, err := Campaign(context.Background(), &Cluster{Docker: d, Project: "seatsafe"}, Config{
+	results, err := Campaign(context.Background(), &Cluster{Docker: d, Project: "seatsafe"}, Config{ShardMap: testShardMap(t),
 		Runs: 1, Kinds: []Kind{None}, HealTimeout: time.Second, Duration: time.Second, Linearizable: true, CheckTimeout: time.Nanosecond,
 		Out: out, Logf: func(string, ...any) {},
 	})
@@ -422,7 +424,7 @@ func TestCampaignWaitsForHolds(t *testing.T) {
 		writeRun(t, dir, auditPass, goodHistory)
 		return consolePass, nil
 	}
-	results, err := Campaign(context.Background(), &Cluster{Docker: d, Project: "seatsafe"}, Config{
+	results, err := Campaign(context.Background(), &Cluster{Docker: d, Project: "seatsafe"}, Config{ShardMap: testShardMap(t),
 		Runs: 4, Kinds: []Kind{None}, HealTimeout: time.Second, Duration: time.Second, Linearizable: true,
 		HoldDrain: drain, Out: t.TempDir(), Logf: func(string, ...any) {},
 	})
@@ -473,7 +475,7 @@ func TestIdempotencyVerdict(t *testing.T) {
 		return consolePass, nil
 	}
 	out := t.TempDir()
-	results, err := Campaign(context.Background(), &Cluster{Docker: d, Project: "seatsafe"}, Config{
+	results, err := Campaign(context.Background(), &Cluster{Docker: d, Project: "seatsafe"}, Config{ShardMap: testShardMap(t),
 		Runs: 3, Kinds: []Kind{None}, HealTimeout: time.Second, Duration: time.Second, Linearizable: true,
 		Out: out, Logf: func(string, ...any) {},
 	})

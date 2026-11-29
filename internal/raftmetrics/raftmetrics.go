@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"time"
 
 	"go.etcd.io/raft/v3"
 
@@ -55,6 +56,8 @@ var (
 	commitIndex = gauge{"seatsafe_raft_commit_index", "Highest log index known to be committed."}
 	applied     = gauge{"seatsafe_raft_applied_index", "Highest log index applied to the state machine."}
 	snapIndex   = gauge{"seatsafe_raft_snapshot_index", "Index of this node's newest snapshot (0 = none)."}
+	leaderSince = gauge{"seatsafe_raft_leader_since_seconds", "Unix time, to the microsecond, when this node learned of its current leader (0 = no leader known)."}
+	prevHeard   = gauge{"seatsafe_raft_previous_leader_heard_seconds", "Unix time, to the microsecond, when this node last heard from its previous leader (0 = none): within a heartbeat of when that leader went away."}
 
 	followerMatch  = gauge{"seatsafe_raft_follower_match_index", "Leader only: highest log index known to be on each follower."}
 	followerLag    = gauge{"seatsafe_raft_follower_lag_entries", "Leader only: entries each follower is behind the leader's last index."}
@@ -74,6 +77,16 @@ func write(w io.Writer, group, node string, st raftnode.Status, names map[uint64
 	one(commitIndex, st.Commit)
 	one(applied, st.Applied)
 	one(snapIndex, st.SnapshotIndex)
+	unix := func(g gauge, t time.Time) {
+		header(w, g)
+		v := "0"
+		if us := t.UnixMicro(); !t.IsZero() && us > 0 {
+			v = fmt.Sprintf("%d.%06d", us/1e6, us%1e6)
+		}
+		fmt.Fprintf(w, "%s{%s} %s\n", g.name, base, v)
+	}
+	unix(leaderSince, st.LeaderSince)
+	unix(prevHeard, st.PrevLeaderHeard)
 
 	if len(st.Followers) == 0 {
 		return // not the leader: no per-follower view
