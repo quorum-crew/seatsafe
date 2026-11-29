@@ -4,6 +4,11 @@
 // SubmitOrder (2PC). Leader discovery, redirects and retries live in
 // internal/groupclient.
 //
+// A browse (ListAvailableSeats) goes to each shard's leader the same way.
+// With Config.FollowerReads it goes instead to the shard's nodes in turn,
+// so that followers take their share of the reads; a node that fails or
+// refuses is followed by one call through the leader path.
+//
 // Error contract (to clients):
 //
 //	OK                 read outcome
@@ -19,6 +24,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -63,6 +69,13 @@ type Config struct {
 	// DefaultCoordinatorAttemptTimeout.
 	Coordinator     groupclient.Config
 	DefaultDeadline time.Duration // default DefaultDeadline
+	// FollowerReads sends each shard's part of a browse to the shard's
+	// nodes in turn instead of to its leader, with the shard attempt
+	// timeout. A storage node with FOLLOWER_READS on answers it as a
+	// follower while it is close to its leader. If the node fails or
+	// refuses, the browse falls back, once, to the leader path. Bookings
+	// never take this path.
+	FollowerReads bool
 }
 
 // shardConfig fills cfg.Group's attempt timeout.
@@ -135,10 +148,28 @@ var LatencyBuckets = []float64{
 	0.025, 0.03, 0.035, 0.04, 0.045, 0.05, 0.06, 0.07, 0.08, 0.09, 0.1, 0.15, 0.25, 0.5, 1, 2,
 }
 
+// Sources of one shard's part of a browse: the values of
+// seatsafe_router_browse_total's source label.
+const (
+	// SourceFollower: answered by the node whose turn it was, which was not
+	// the shard's leader as far as the router knew.
+	SourceFollower = "follower"
+	// SourceLeader: asked of the leader, because follower reads are off or
+	// because it was the leader's turn.
+	SourceLeader = "leader"
+	// SourceFallback: the node whose turn it was failed or refused, and the
+	// leader path was asked instead.
+	SourceFallback = "fallback"
+)
+
+// BrowseSources lists every source, so the series can start at 0.
+var BrowseSources = []string{SourceFollower, SourceLeader, SourceFallback}
+
 // Metrics are the router's own series.
 type Metrics struct {
 	Duration *metrics.HistogramVec // method, outcome, path
 	Requests *metrics.CounterVec   // method, outcome, path
+	Browse   *metrics.CounterVec   // source
 }
 
 // Router implements seatsafev1.BookingServiceServer.
@@ -149,6 +180,10 @@ type Router struct {
 	shards   map[uint32]*groupclient.Group
 	coord    *groupclient.Group
 	deadline time.Duration
+	// followerReads is Config.FollowerReads; turn counts each shard's
+	// browses, to pick the node whose turn it is.
+	followerReads bool
+	turn          map[uint32]*atomic.Uint64
 
 	Metrics      *Metrics
 	GroupMetrics *groupclient.Metrics
@@ -161,17 +196,25 @@ func New(sm *shardmap.Map, cfg Config, reg *metrics.Registry) (*Router, error) {
 		return nil, err
 	}
 	r := &Router{
-		sm:       sm,
-		shards:   map[uint32]*groupclient.Group{},
-		deadline: cfg.DefaultDeadline,
+		sm:            sm,
+		shards:        map[uint32]*groupclient.Group{},
+		deadline:      cfg.DefaultDeadline,
+		followerReads: cfg.FollowerReads,
+		turn:          map[uint32]*atomic.Uint64{},
 		Metrics: &Metrics{
 			Duration: reg.NewHistogramVec("seatsafe_router_request_duration_seconds", "Router request latency.", LatencyBuckets, "method", "outcome", "path"),
 			Requests: reg.NewCounterVec("seatsafe_router_requests_total", "Router requests by outcome.", "method", "outcome", "path"),
+			Browse: reg.NewCounterVec("seatsafe_router_browse_total",
+				"Per-shard browse calls by who was asked: follower (the node whose turn it was, not the leader), leader, or fallback (that node failed or refused, so the leader was asked).", "source"),
 		},
 		GroupMetrics: groupclient.NewMetrics(reg),
 	}
+	for _, s := range BrowseSources {
+		r.Metrics.Browse.Init(s)
+	}
 	r.deadline = cfg.deadline()
 	for _, id := range sm.ShardIDs() {
+		r.turn[id] = &atomic.Uint64{}
 		name := fmt.Sprintf("shard-%d", id)
 		r.GroupMetrics.Init(name)
 		g, err := groupclient.New(name, sm.ShardNodes(id), cfg.shardConfig(), r.GroupMetrics)
@@ -334,14 +377,10 @@ func (r *Router) list(ctx context.Context, req *seatsafev1.ListAvailableSeatsReq
 	var wg sync.WaitGroup
 	for i, id := range ids {
 		wg.Add(1)
-		go func(i int, g *groupclient.Group) {
+		go func(i int, id uint32) {
 			defer wg.Done()
-			errs[i] = g.Call(ctx, func(ctx context.Context, cc grpc.ClientConnInterface, opts ...grpc.CallOption) error {
-				var err error
-				parts[i], err = seatsafev1.NewShardServiceClient(cc).ListAvailable(ctx, req, opts...)
-				return err
-			})
-		}(i, r.shards[id])
+			parts[i], errs[i] = r.listShard(ctx, id, req)
+		}(i, id)
 	}
 	wg.Wait()
 	out := &seatsafev1.ListAvailableSeatsResponse{}
@@ -353,6 +392,45 @@ func (r *Router) list(ctx context.Context, req *seatsafev1.ListAvailableSeatsReq
 	}
 	sort.Slice(out.Sections, func(i, j int) bool { return out.Sections[i].GetSectionId() < out.Sections[j].GetSectionId() })
 	return out, path, nil
+}
+
+// listShard gets one shard's part of a browse.
+//
+// Without follower reads it asks the leader, through the group client. With
+// them it asks the node whose turn it is, in a round robin over all of the
+// shard's nodes, once and with the attempt timeout. Any error from that
+// node, a refusal (FAILED_PRECONDITION: a follower that is not close enough
+// to its leader, or has follower reads off) included, is followed by one
+// call through the leader path, whose answer or error is final.
+func (r *Router) listShard(ctx context.Context, id uint32, req *seatsafev1.ListAvailableSeatsRequest) (*seatsafev1.ListAvailableSeatsResponse, error) {
+	g := r.shards[id]
+	var resp *seatsafev1.ListAvailableSeatsResponse
+	call := func(ctx context.Context, cc grpc.ClientConnInterface, opts ...grpc.CallOption) error {
+		var err error
+		resp, err = seatsafev1.NewShardServiceClient(cc).ListAvailable(ctx, req, opts...)
+		return err
+	}
+	source := SourceLeader
+	if r.followerReads {
+		addrs := g.Addrs()
+		addr := addrs[(r.turn[id].Add(1)-1)%uint64(len(addrs))]
+		// The leader known before the call: afterwards it may have changed.
+		wasLeader := addr == g.Leader()
+		if err := g.CallNode(ctx, addr, call); err == nil {
+			if !wasLeader {
+				source = SourceFollower
+			}
+			r.Metrics.Browse.Inc(source)
+			return resp, nil
+		}
+		source = SourceFallback
+	}
+	err := g.Call(ctx, call)
+	r.Metrics.Browse.Inc(source)
+	if err != nil {
+		return nil, err
+	}
+	return resp, nil
 }
 
 // outcomeLabel turns BOOKING_OUTCOME_CONFIRMED into CONFIRMED.

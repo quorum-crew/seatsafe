@@ -9,9 +9,14 @@
 //	           to a shard group, in ms (default 500)
 //	ROUTER_COORD_ATTEMPT_MS  deadline of one SubmitOrder attempt to the
 //	           coordinator group, in ms (default 1000)
+//	ROUTER_FOLLOWER_READS  true: each shard's part of a browse goes to the
+//	           shard's nodes in turn instead of to its leader, and falls
+//	           back to the leader once if that node fails or refuses
+//	           (default false). Storage nodes need FOLLOWER_READS=true to
+//	           answer as followers.
 //
-// Both must be shorter than the 2 s client deadline; the router refuses to
-// start otherwise.
+// Both attempt timeouts must be shorter than the 2 s client deadline; the
+// router refuses to start otherwise.
 package main
 
 import (
@@ -53,8 +58,8 @@ func main() {
 	}
 }
 
-// configFromEnv reads ROUTER_SHARD_ATTEMPT_MS and ROUTER_COORD_ATTEMPT_MS and
-// checks them against the client deadline.
+// configFromEnv reads ROUTER_SHARD_ATTEMPT_MS and ROUTER_COORD_ATTEMPT_MS,
+// checks them against the client deadline, and reads ROUTER_FOLLOWER_READS.
 func configFromEnv(getenv func(string) string) (router.Config, error) {
 	shard, err := attemptTimeout(getenv, "ROUTER_SHARD_ATTEMPT_MS", router.DefaultShardAttemptTimeout)
 	if err != nil {
@@ -65,6 +70,13 @@ func configFromEnv(getenv func(string) string) (router.Config, error) {
 		return router.Config{}, err
 	}
 	cfg := router.Config{Group: groupclient.Config{AttemptTimeout: shard}, Coordinator: groupclient.Config{AttemptTimeout: coord}}
+	if v := getenv("ROUTER_FOLLOWER_READS"); v != "" {
+		on, err := strconv.ParseBool(v)
+		if err != nil {
+			return router.Config{}, fmt.Errorf("ROUTER_FOLLOWER_READS must be true or false, got %q", v)
+		}
+		cfg.FollowerReads = on
+	}
 	if err := cfg.Validate(); err != nil {
 		return router.Config{}, fmt.Errorf("%w (ROUTER_SHARD_ATTEMPT_MS=%q, ROUTER_COORD_ATTEMPT_MS=%q)", err, getenv("ROUTER_SHARD_ATTEMPT_MS"), getenv("ROUTER_COORD_ATTEMPT_MS"))
 	}
