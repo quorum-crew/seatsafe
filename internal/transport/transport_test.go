@@ -271,13 +271,13 @@ func TestSnapshotOverGRPC(t *testing.T) {
 	const group = 1
 	ids := []uint64{1, 2, 3}
 	addrs := map[uint64]string{}
-	lis := map[uint64]net.Listener{}
+	lis := map[uint64]*gateListener{}
 	for _, id := range ids {
 		l, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
 		}
-		lis[id], addrs[id] = l, l.Addr().String()
+		lis[id], addrs[id] = newGateListener(l), l.Addr().String()
 	}
 	quiet := &raft.DefaultLogger{Logger: log.New(io.Discard, "", 0)}
 	nodes, sms, servers := map[uint64]*raftnode.Node{}, map[uint64]*bigSM{}, map[uint64]*grpc.Server{}
@@ -313,20 +313,13 @@ func TestSnapshotOverGRPC(t *testing.T) {
 	lead := waitLeader(t, members)
 	follower := lead%3 + 1
 
-	// Cut the follower off by stopping its gRPC server, then write enough
-	// for the leader to compact past it.
-	servers[follower].Stop()
+	// Cut the follower off at its listener, then write enough for the leader
+	// to compact past it. The port stays ours throughout (#48).
+	lis[follower].Cut()
 	for i := range 60 {
 		propose(t, nodes[lead], fmt.Sprintf("e-%d", i))
 	}
-	l, err := net.Listen("tcp", addrs[follower])
-	if err != nil {
-		t.Fatal(err)
-	}
-	gs := grpc.NewServer(grpc.MaxRecvMsgSize(MaxMsgSize))
-	trs[follower].Register(gs)
-	go gs.Serve(l)
-	servers[follower] = gs
+	lis[follower].Restore()
 
 	waitSame(t, members, 60)
 	sms[follower].mu.Lock()
