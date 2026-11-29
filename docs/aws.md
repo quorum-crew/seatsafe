@@ -161,7 +161,7 @@ The two differ by more than a hop when the old leader is paused or partitioned i
 
 **Resuming.** A campaign is resumable: start it again with the same `-name` (or `-out`) and the finished runs are kept.
 
-**`-detach`** puts the image's own `clusterctl`, the inventory and the layout under `/opt/seatsafe` on loadgen-1 and starts the campaign there under `nohup`, using private addresses. The campaign needs an ssh key that every host accepts. The Terraform puts one at `/opt/seatsafe/ssh_key` on loadgen-1. On hosts made another way, `-copy-key` copies the inventory's key there.
+**`-detach`** puts the image's own `clusterctl`, the inventory and the layout under `/opt/seatsafe` on loadgen-1 and starts the campaign there under `nohup`, using private addresses. The campaign needs an ssh key that every host accepts. The Terraform puts one at `/opt/seatsafe/ssh_key` on loadgen-1. On hosts made another way, `-copy-key` copies the inventory's key there. It copies everything the campaign reads there (the inventory, `gen/layout.json`, `gen/shardmap.json`) and does not start it if one is missing; a campaign without its shard map would run and measure no client failover. It refuses while a campaign of that name is running. `campaign-status` goes by the process id written at the start and prints `RUNNING`, `FINISHED` (every run recorded) or `DIED` (the process is gone with runs missing), the runs done out of the total, and the last run's verdict. A fault run whose client-side failover could not be measured although orders went to the faulted group is an `ERROR` in the summary, never a pass.
 
 ### Collecting results
 

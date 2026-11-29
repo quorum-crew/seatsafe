@@ -319,8 +319,9 @@ func TestParseStat(t *testing.T) {
 }
 
 // A detached campaign: the image's own clusterctl, the inventory, the
-// layout and (only if asked) the key go to the first load generator host,
-// and the campaign is started there under nohup, on private addresses.
+// layout, the shard map and (only if asked) the key go to the first load
+// generator host, and the campaign is started there under nohup, on private
+// addresses, with its process id written next to its log.
 func TestDetach(t *testing.T) {
 	work := t.TempDir()
 	invFile := filepath.Join(work, "inventory.yaml")
@@ -339,6 +340,8 @@ func TestDetach(t *testing.T) {
 		}
 	}
 	c := newCtl(t, f)
+	c.Dir = genDir(t, CampaignFiles...)
+	gen := filepath.ToSlash(c.Dir)
 	d, err := c.Detach(context.Background(), invFile, key, "nov21", []string{"-runs", "90", "-seed", "7"})
 	if err != nil {
 		t.Fatal(err)
@@ -348,14 +351,20 @@ func TestDetach(t *testing.T) {
 	}
 	got := f.On("loadgen-1")
 	want := []string{
+		"", // is one already running? (TestDetachWritesPidAndRefusesASecondCampaign)
 		"mkdir -p /opt/seatsafe/bin /opt/seatsafe/gen /opt/seatsafe/results",
 		"", // the inventory, checked below
-		"copy gen/layout.json -> /opt/seatsafe/gen/layout.json",
+		"copy " + gen + "/layout.json -> /opt/seatsafe/gen/layout.json",
+		"copy " + gen + "/shardmap.json -> /opt/seatsafe/gen/shardmap.json",
 		"copy " + filepath.ToSlash(key) + " -> /opt/seatsafe/ssh_key",
 		"chmod 600 /opt/seatsafe/ssh_key",
 		"docker rm -f ss-extract >/dev/null 2>&1; docker create --name ss-extract 123456789012.dkr.ecr.us-west-2.amazonaws.com/seatsafe:latest >/dev/null && docker cp ss-extract:/usr/local/bin/clusterctl /opt/seatsafe/bin/clusterctl && docker rm ss-extract >/dev/null",
-		"test -f /opt/seatsafe/ssh_key",
-		"cd /opt/seatsafe && nohup /opt/seatsafe/bin/clusterctl -inventory /opt/seatsafe/inventory.yaml -dir /opt/seatsafe/gen -ssh-private campaign -out /opt/seatsafe/results/nov21 -runs 90 -seed 7 > /opt/seatsafe/results/nov21.log 2>&1 < /dev/null & echo started",
+		"test -s /opt/seatsafe/bin/clusterctl",
+		"test -s /opt/seatsafe/inventory.yaml",
+		"test -s /opt/seatsafe/ssh_key",
+		"test -s /opt/seatsafe/gen/layout.json",
+		"test -s /opt/seatsafe/gen/shardmap.json",
+		"cd /opt/seatsafe && echo 90 > /opt/seatsafe/results/nov21.runs && { nohup /opt/seatsafe/bin/clusterctl -inventory /opt/seatsafe/inventory.yaml -dir /opt/seatsafe/gen -ssh-private campaign -out /opt/seatsafe/results/nov21 -runs 90 -seed 7 > /opt/seatsafe/results/nov21.log 2>&1 < /dev/null & echo $! > /opt/seatsafe/results/nov21.pid; } && echo started",
 	}
 	if len(got) != len(want) {
 		t.Fatalf("%d commands:\n%s", len(got), strings.Join(got, "\n"))
@@ -365,7 +374,7 @@ func TestDetach(t *testing.T) {
 			t.Fatalf("command %d:\n%s\nwant:\n%s", i, got[i], want[i])
 		}
 	}
-	if !strings.HasSuffix(got[1], " -> /opt/seatsafe/inventory.yaml") || !strings.Contains(remoteInv, "ssh_key: /opt/seatsafe/ssh_key\n") || strings.Contains(remoteInv, "~/.ssh") {
+	if !strings.HasSuffix(got[2], " -> /opt/seatsafe/inventory.yaml") || !strings.Contains(remoteInv, "ssh_key: /opt/seatsafe/ssh_key\n") || strings.Contains(remoteInv, "~/.ssh") {
 		t.Fatalf("the inventory on the host:\n%s", remoteInv)
 	}
 	if _, err := inventory.Parse([]byte(remoteInv)); err != nil {
@@ -377,7 +386,7 @@ func TestDetach(t *testing.T) {
 
 	// Without a key file nothing is copied, and a host without a key is an error.
 	f = &Fake{Reply: func(_ inventory.Host, cmd string) (string, error) {
-		if strings.HasPrefix(cmd, "test -f") {
+		if cmd == "test -s /opt/seatsafe/ssh_key" {
 			return "", errors.New("exit status 1")
 		}
 		return "", nil
@@ -388,7 +397,7 @@ func TestDetach(t *testing.T) {
 		t.Fatalf("%v", err)
 	}
 	for _, cmd := range f.On("loadgen-1") {
-		if strings.Contains(cmd, "ssh_key") && !strings.HasPrefix(cmd, "test -f") || strings.Contains(cmd, "nohup") {
+		if strings.Contains(cmd, "ssh_key") && !strings.HasPrefix(cmd, "test -s") || strings.Contains(cmd, "nohup") {
 			t.Fatalf("without a key: %s", cmd)
 		}
 	}
@@ -398,7 +407,7 @@ func TestDetach(t *testing.T) {
 	if _, err := c.CampaignStatus(context.Background(), "nov21"); err != nil {
 		t.Fatal(err)
 	}
-	if cmd := f.On("loadgen-1")[0]; !strings.Contains(cmd, "tail -n 8 /opt/seatsafe/results/nov21.log") || !strings.Contains(cmd, "cat /opt/seatsafe/results/nov21/summary.md") || !strings.Contains(cmd, "pgrep -f") {
+	if cmd := f.On("loadgen-1")[0]; !strings.Contains(cmd, "tail -n 8 /opt/seatsafe/results/nov21.log") || !strings.Contains(cmd, "cat /opt/seatsafe/results/nov21/summary.md") || !strings.Contains(cmd, "/opt/seatsafe/results/nov21.pid") {
 		t.Fatalf("%s", cmd)
 	}
 	if err := c.FetchResults(context.Background(), "nov21", "results/nov21"); err != nil || f.On("loadgen-1")[1] != "fetch /opt/seatsafe/results/nov21 -> results/nov21" {
