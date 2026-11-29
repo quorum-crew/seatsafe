@@ -299,6 +299,16 @@ func (n *Node) loadState(rc *raft.Config) (bool, error) {
 		n.confState = snap.Metadata.ConfState
 		n.snapIndex.Store(snap.Metadata.Index)
 	}
+	// A snapshot only ever covers committed entries, so its index is a lower
+	// bound on the commit index. Raise a saved commit index that is below it:
+	// raft panics at restart when Commit < the snapshot index (#51). Pebble's
+	// WAL already makes that unreachable (the snapshot's synced write covers
+	// the earlier HardState writes); this guard does not depend on it.
+	if !raft.IsEmptyHardState(hs) && !raft.IsEmptySnap(snap) && hs.Commit < snap.Metadata.Index {
+		n.log.Warningf("raftnode: saved commit index %d is below the snapshot index %d; using %d",
+			hs.Commit, snap.Metadata.Index, snap.Metadata.Index)
+		hs.Commit = snap.Metadata.Index
+	}
 	if err := n.storage.SetHardState(hs); err != nil {
 		return false, fmt.Errorf("raftnode: load hard state: %w", err)
 	}
