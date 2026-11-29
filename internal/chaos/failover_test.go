@@ -231,7 +231,7 @@ func TestFaultWaitsForTheLoad(t *testing.T) {
 		t.Fatalf("killed %v after the load was asked for; the load starts after 600ms and the fault 200ms into it", d)
 	}
 	res := results[0]
-	if res.InjectAt < 200*time.Millisecond || res.InjectAt > 400*time.Millisecond || (res.HeardAtUnixNs-killed.UnixNano()) > 1000 || (killed.UnixNano()-res.HeardAtUnixNs) > 1000 || res.LeaderAtUnixNs == 0 {
+	if res.InjectAt < 200*time.Millisecond || res.InjectAt > 400*time.Millisecond || (res.HeardAtUnixNs-killed.UnixNano()) > 2000 || (killed.UnixNano()-res.HeardAtUnixNs) > 2000 || res.LeaderAtUnixNs == 0 {
 		t.Fatalf("inject at %v, old leader heard at %d, leader at %d", res.InjectAt, res.HeardAtUnixNs, res.LeaderAtUnixNs)
 	}
 	// The fault time is this tool's clock when it started the kill: just

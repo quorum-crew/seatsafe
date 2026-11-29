@@ -182,7 +182,10 @@ func TestRaftFailoverLeader(t *testing.T) {
 	before := time.Now()
 	_ = r.Kill(ctx, []string{"shard1-node2"})
 	rf := c.raftFailover(ctx, 1, []string{"shard1-node2"}, before)
-	if rf.Leader != 3 || !rf.Changed || (rf.D-120*time.Millisecond).Abs() > time.Microsecond || (rf.Heard.Sub(r.faultAt["shard1-node2"])).Abs() > time.Microsecond {
+	// The fake reports the stamps to the microsecond, as the nodes do, and
+	// they come back through a float64: up to 1 µs of truncation and a
+	// quarter more of rounding.
+	if rf.Leader != 3 || !rf.Changed || (rf.D-120*time.Millisecond).Abs() > 2*time.Microsecond || (rf.Heard.Sub(r.faultAt["shard1-node2"])).Abs() > 2*time.Microsecond {
 		t.Fatalf("after failover: %+v", rf)
 	}
 	d := &fakeDocker{leader: 2}
