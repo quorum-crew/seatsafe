@@ -140,6 +140,14 @@ func (c *Ctl) load(ctx context.Context, dir string, args []string) (*loadgen.Sum
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
+	// A run that is started again (a resumed campaign uses the same
+	// directory) must not read what an earlier try left behind.
+	if err := os.RemoveAll(filepath.Join(dir, "workers")); err != nil {
+		return nil, err
+	}
+	for _, old := range []string{"summary.json", "audit.json", "history.jsonl"} {
+		_ = os.Remove(filepath.Join(dir, old))
+	}
 
 	// One results directory per host for this run, under its config
 	// directory (never under /data).

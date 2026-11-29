@@ -172,7 +172,7 @@ func TestFailoverIsTimedByTheNodes(t *testing.T) {
 				outageRun(t, dir, start, nil)
 				return consolePass, nil
 			}
-			cfg := Config{Runs: 1, Seed: 5, Plan: []Step{step},
+			cfg := Config{ShardMap: testShardMap(t), Runs: 1, Seed: 5, Plan: []Step{step},
 				InjectAfter: [2]time.Duration{50 * time.Millisecond, 50 * time.Millisecond}, FaultFor: [2]time.Duration{time.Second, time.Second},
 				HealTimeout: 5 * time.Second, Duration: time.Second, Resume: true, Out: t.TempDir(), Logf: func(string, ...any) {}}
 			results, err := Campaign(context.Background(), &Cluster{Remote: r}, cfg)
@@ -216,7 +216,7 @@ func TestFaultWaitsForTheLoad(t *testing.T) {
 		outageRun(t, dir, asked, nil)
 		return consolePass, nil
 	}
-	cfg := Config{Runs: 1, Seed: 5, Plan: []Step{{KillLeader, TargetShard}},
+	cfg := Config{ShardMap: testShardMap(t), Runs: 1, Seed: 5, Plan: []Step{{KillLeader, TargetShard}},
 		InjectAfter: [2]time.Duration{200 * time.Millisecond, 200 * time.Millisecond}, FaultFor: [2]time.Duration{300 * time.Millisecond, 300 * time.Millisecond},
 		HealTimeout: 5 * time.Second, Duration: time.Second, Resume: true, Out: t.TempDir(), Logf: func(string, ...any) {}}
 	results, err := Campaign(context.Background(), &Cluster{Remote: r}, cfg)
@@ -238,5 +238,90 @@ func TestFaultWaitsForTheLoad(t *testing.T) {
 	// before the kill took effect, not a time read back from the cluster.
 	if d := killed.UnixNano() - res.FaultAtUnixNs; res.FaultAtUnixNs == 0 || d < 0 || d > int64(50*time.Millisecond) {
 		t.Fatalf("fault time %d is %d ns before the kill took effect, want 0 to 50 ms", res.FaultAtUnixNs, d)
+	}
+}
+
+// testShardMap writes a shard map for these tests. It has the sections of
+// the synthetic history ("mine" and "other"), and not section "s" of the
+// canned histories, whose times are made up: with no order on any group,
+// those runs have no client-side failover to measure, which is not an error.
+func testShardMap(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "shardmap.json")
+	m := `{"version":1,"coordinator":{"nodes":["c:1"]},"shards":[{"shard_id":1,"nodes":["a:1"]},{"shard_id":2,"nodes":["b:1"]},{"shard_id":3,"nodes":["d:1"]}],
+		"sections":[{"event_id":"e","section_id":"mine","shard_id":1},{"event_id":"e","section_id":"other","shard_id":2}]}`
+	if err := os.WriteFile(path, []byte(m), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// A fault run whose client-side failover could not be measured is an ERROR,
+// never a pass: a campaign started without its shard map (a detached one
+// used to be) ran every run to the end and recorded -1 for each.
+func TestUnmeasuredClientFailoverIsAnError(t *testing.T) {
+	campaign := func(shardMap string) Result {
+		t.Helper()
+		r := &fakeRemote{}
+		r.load = func(dir string, _ []string) (string, error) {
+			start := time.Now()
+			time.Sleep(700 * time.Millisecond)
+			outageRun(t, dir, start, nil)
+			return consolePass, nil
+		}
+		results, err := Campaign(context.Background(), &Cluster{Remote: r}, Config{Runs: 1, Seed: 5, Plan: []Step{{KillLeader, TargetShard}},
+			ShardMap:    shardMap,
+			InjectAfter: [2]time.Duration{100 * time.Millisecond, 100 * time.Millisecond}, FaultFor: [2]time.Duration{200 * time.Millisecond, 200 * time.Millisecond},
+			HealTimeout: 5 * time.Second, Duration: time.Second, Resume: true, Out: t.TempDir(), Logf: func(string, ...any) {}})
+		if err != nil || len(results) != 1 {
+			t.Fatalf("%v %v", results, err)
+		}
+		return results[0]
+	}
+	missing := campaign(filepath.Join(t.TempDir(), "no-such-shardmap.json"))
+	if missing.Verdict != VerdictError || missing.ClientFailover != -1 || !strings.Contains(missing.Reason, "client-side failover not measured") || !strings.Contains(missing.Reason, "no-such-shardmap.json") {
+		t.Fatalf("without a shard map: verdict %s, client failover %v, reason %q; want ERROR, -1 and the missing file named", missing.Verdict, missing.ClientFailover, missing.Reason)
+	}
+	s := Summarize([]Result{missing})
+	if !strings.Contains(s, "0 PASS") || !strings.Contains(s, "1 ERROR") || !strings.Contains(s, "client-side failover not measured") {
+		t.Fatalf("the summary does not count the run as an error:\n%s", s)
+	}
+	// With the shard map the same run passes.
+	if ok := campaign(testShardMap(t)); ok.Verdict != VerdictPass || ok.ClientFailoverErr != "" {
+		t.Fatalf("with a shard map: verdict %s, %q", ok.Verdict, ok.ClientFailoverErr)
+	}
+}
+
+// What decides: an unmeasured failover turns a pass into an ERROR, and
+// leaves a real failure a failure.
+func TestDecideClientFailoverError(t *testing.T) {
+	r := Result{Audit: "audit PASS: 3 orders", Fault: "kill-leader shard 1 shard1-node2", ClientFailoverErr: "no order to shard 1 was first sent within 2s after the fault, of 40 orders to it in the run"}
+	r.decide(nil, nil, nil, nil)
+	if r.Verdict != VerdictError || !strings.Contains(r.Reason, "no order to shard 1") {
+		t.Fatalf("%s %q", r.Verdict, r.Reason)
+	}
+	f := Result{Audit: "audit FAIL: double-booked 1", Fault: "kill-leader shard 1 shard1-node2", ClientFailoverErr: "x"}
+	f.decide(nil, nil, nil, nil)
+	if f.Verdict != VerdictFail {
+		t.Fatalf("a failed audit with an unmeasured failover: %s", f.Verdict)
+	}
+	ok := Result{Audit: "audit PASS: 3 orders", Fault: "kill-leader shard 1 shard1-node2"}
+	ok.decide(nil, nil, nil, nil)
+	if ok.Verdict != VerdictPass {
+		t.Fatalf("%s %q", ok.Verdict, ok.Reason)
+	}
+}
+
+// Touched tells "the load never used this group" (nothing to measure) from
+// "it did, but not in the window" (a measurement is missing).
+func TestMeasureClientFailoverTouched(t *testing.T) {
+	attempts := synthetic()
+	mine := func(a loadgen.Attempt) bool { return strings.Contains(a.Seats[0], "/mine/") }
+	nobody := func(a loadgen.Attempt) bool { return false }
+	if cf := MeasureClientFailover(attempts, nobody, 1000*msNs, 3000*msNs); cf.D != -1 || cf.Touched != 0 {
+		t.Fatalf("a group with no orders: %+v", cf)
+	}
+	if cf := MeasureClientFailover(attempts, mine, 9000*msNs, 11000*msNs); cf.D != -1 || cf.Touched != 404 {
+		t.Fatalf("a window after the load: %+v, want -1 with 404 orders touched", cf)
 	}
 }

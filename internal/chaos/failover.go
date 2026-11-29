@@ -147,6 +147,10 @@ type ClientFailover struct {
 	// Spacing is the longest time between two orders of the group being
 	// first sent, in the second before Start: the client's resolution.
 	Spacing time.Duration
+	// Touched is how many orders of the whole history touch the group: 0
+	// means the load never used it (no cross-shard orders, for the
+	// coordinator), and there is nothing to measure.
+	Touched int
 	// Orders is how many orders of the group were first sent in the
 	// window, and Unanswered how many of them got no answer at all (each
 	// counts with its last attempt's return, a lower bound).
@@ -221,6 +225,7 @@ func MeasureClientFailover(attempts []loadgen.Attempt, touches func(loadgen.Atte
 			o.answer, o.ok = a.ReturnNs, true
 		}
 	}
+	cf.Touched = len(orders)
 	var starts []int64
 	for _, o := range orders {
 		starts = append(starts, o.first)
