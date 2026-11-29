@@ -214,7 +214,7 @@ cluster and `clusterctl gen -set KEY=VALUE` for the machines of an inventory.
 | `ROUTER_FOLLOWER_READS` | router | false (true in compose and `clusterctl gen`) | browses go to a shard's nodes in turn, with one fallback to the leader |
 | `FOLLOWER_READS` | storage | false (true in compose and `clusterctl gen`) | a follower answers a browse while it is close to its leader |
 | `FOLLOWER_READ_MAX_STALENESS_MS` | storage | the election timeout, 250 | how long ago a follower may last have heard from its leader and still answer |
-| `FOLLOWER_READ_MAX_LAG` | storage | 1000 | committed entries a follower may still have to apply and yet answer |
+| `FOLLOWER_READ_MAX_LAG` | storage | 1000 | a follower's apply backlog (entries it knows are committed and has not applied) at which it still answers; not its distance from the leader |
 | `RAFT_LEADER_SEND_FIRST` | storage, coordinator | true | a leader sends its appends before its own fsync |
 | `RAFT_EARLY_APPLY` | storage, coordinator | true | entries already on this node's disk are applied without waiting for the next fsync |
 | `GC_RETENTION_MS` | storage, coordinator | 120000 | how long a finished request or transaction is remembered, so that a retry gets the first answer |

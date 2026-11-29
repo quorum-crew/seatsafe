@@ -2,6 +2,7 @@
 """Reads what scripts/aws-day.sh collected. Standard library only.
 
   aws_day_summary.py check <dir>       exit 3 if a run under <dir> did not pass its audit or bookings check
+  aws_day_summary.py campaign-check <dir>  exit 3 if a fault run has no client failover, or the results are nested
   aws_day_summary.py ramp-max <dir>    the median max sustainable rate of the ramp runs under <dir>
   aws_day_summary.py coord <dir>       attempt_timeout retries and replayed first answers of the runs under <dir>
   aws_day_summary.py summary <dir>     one table across every step under <dir>, as Markdown
@@ -89,6 +90,41 @@ def cmd_check(root):
         print("FAILED: " + b)
     if not bad:
         print("%d run(s) under %s: audit and bookings verdict PASS" % (seen, root))
+    return 3 if bad else 0
+
+
+# Faults that take a leader away: a run of one must have measured how long
+# clients waited.
+LEADER_FAULTS = ("kill-leader", "pause-leader", "partition", "isolate-leader", "az-outage")
+
+
+def cmd_campaign_check(root):
+    """A fetched campaign is usable: its runs.jsonl is in root itself (not one
+    level down, where scp -r into an existing directory would put it), no
+    directory holds a copy of itself, and every fault run that took a leader
+    away has a client-side failover."""
+    bad = []
+    top = os.path.join(root, "runs.jsonl")
+    if not os.path.exists(top):
+        nested = glob.glob(os.path.join(root, "*", "runs.jsonl"))
+        bad.append("no runs.jsonl in %s%s" % (root, " (it is nested: %s)" % nested[0] if nested else ""))
+    for dirpath, dirnames, _ in os.walk(root):
+        base = os.path.basename(dirpath)
+        if base in dirnames and not base.startswith("."):
+            bad.append("nested directory: %s" % os.path.join(dirpath, base))
+    runs = read_runs(top) if os.path.exists(top) else []
+    faults = 0
+    for run in runs:
+        if run.get("Kind") not in LEADER_FAULTS or run.get("Verdict") == "SKIP":
+            continue
+        faults += 1
+        if run.get("ClientFailover", -1) <= 0:
+            why = run.get("ClientFailoverErr") or run.get("Reason") or "not measured"
+            bad.append("run %s (%s %s): client failover %s: %s" % (run.get("Run"), run.get("Kind"), run.get("Target"), run.get("ClientFailover"), why))
+    for b in bad:
+        print("FAILED: " + b)
+    if not bad:
+        print("%d run(s), %d of them leader faults, each with a client failover; nothing nested under %s" % (len(runs), faults, root))
     return 3 if bad else 0
 
 
@@ -253,7 +289,7 @@ def hms(secs):
 
 
 def main(argv):
-    cmds = {"check": cmd_check, "ramp-max": cmd_ramp_max, "coord": cmd_coord, "summary": cmd_summary}
+    cmds = {"check": cmd_check, "campaign-check": cmd_campaign_check, "ramp-max": cmd_ramp_max, "coord": cmd_coord, "summary": cmd_summary}
     if len(argv) != 3 or argv[1] not in cmds:
         print(__doc__, file=sys.stderr)
         return 2

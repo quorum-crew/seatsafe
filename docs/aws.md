@@ -180,24 +180,34 @@ The two differ by more than a hop when the old leader is paused or partitioned i
 
 ## Measurement day
 
-`scripts/aws-day.sh` runs every experiment we want from the cluster, most important first, with nothing but the clusterctl commands and presets above. It can be stopped anywhere (Ctrl-C) and started again: a step whose results exist is skipped.
+`scripts/aws-day.sh` runs every experiment we want from the cluster, most important first, with nothing but the clusterctl commands and presets above. It can be stopped anywhere (Ctrl-C) and started again: a step whose results exist is skipped. The chaos campaign runs overnight, before the benchmarks.
+
+**Sunday night: smoke, then the campaign.**
 
 ```sh
-deploy/aws/push-image.sh                      # after terraform apply, from a commit with cmd/clusterctl
-scripts/aws-day.sh -campaign-last             # benchmarks while we watch, the campaign overnight
-scripts/aws-day.sh -campaign-last             # the next morning: fetches and checks the campaign
-cd deploy/aws/terraform && terraform destroy  # only after that
+deploy/aws/push-image.sh      # after terraform apply, from a commit with cmd/clusterctl
+scripts/aws-day.sh            # step a, then starts step b and returns; add -campaign-runs 300 if it is late
 ```
 
-Other ways to run it: `scripts/aws-day.sh` (the campaign second, see below), `-only <step>`, `-from <step>` (that step and the later ones again; the old results are kept aside as `<step>.old-<time>`), `-optional` (also the tick step), `-rate N` (instead of 80% of the ramp's result), `-seats N` (default 1,000,000), `-quick` (a rehearsal: 10 s runs, one repeat, a campaign of 3 runs).
+- Step a ends with a 3-run **detached** campaign, about 5 minutes: the script waits for `campaign-status` to say `FINISHED`, fetches it, and checks that every run passed, that every fault run has a real client-side failover (not -1), and that the fetched directory is not nested. This is the first time detach, status and fetch run for real.
+- Only if all of that passes does step b start the full campaign, detached on loadgen-1. The script prints when it should be done (about 100 s a run: 500 runs are about 14 hours, 300 about 8.5) and returns.
+- The cluster stays up, and nothing else may run on it. The script, started again while the campaign runs, says so and stops.
 
-**The campaign and the other steps cannot share the cluster.** A campaign kills nodes and wipes every `/data` every 5 runs; a benchmark resets the cluster before every run. Run together, both are worthless. So:
+**Monday: fetch the campaign, then steps c to g.**
 
-- Without `-campaign-last`, the campaign is step b and the script **waits** for it, about 14 hours, before the benchmarks start. Ctrl-C while it waits leaves the campaign running, and the next start waits again.
-- With `-campaign-last`, the campaign is started after everything else and the script returns. Start the script again later: it fetches the results and checks them. Until then, do not destroy the cluster.
-- Any other step refuses to start while `campaign-status` says the campaign is running.
+```sh
+scripts/aws-day.sh                            # the same arguments as on Sunday
+cd deploy/aws/terraform && terraform destroy  # when it has printed its last summary
+```
 
-**What stops the day.** A run whose audit or bookings verdict is not PASS stops the script at once, with the run named. Settings a step changed are put back first (the env files; the cluster is left as the failed run left it, so look, then `clusterctl reset`).
+- It starts with `campaign-status`. `RUNNING`: it says how many runs are left and when they should be done, and stops; nothing was touched. `FINISHED`: it fetches the campaign into `results/aws/campaign/1`, makes the same checks as for the 3-run one, and goes on with step c. `DIED` (the process is gone with runs missing): it fetches what there is and stops, with the command that carries the campaign on from where it stopped.
+- Steps c to g then run in order, about 4 h 40 min.
+
+Other ways to run it: `-only <step>`, `-from <step>` (that step and the later ones again; the old results are kept aside as `<step>.old-<time>`; a campaign is never started over, only resumed), `-optional` (also the tick step), `-campaign-runs N` (default 500), `-rate N` (instead of 80% of the ramp's result), `-seats N` (default 1,000,000), `-quick` (a rehearsal: 10 s runs, one repeat, a campaign of 3 runs).
+
+**The campaign and the other steps cannot share the cluster.** A campaign kills nodes and wipes every `/data` every 5 runs; a benchmark resets the cluster before every run. Run together, both are worthless. Every step but the campaign's own asks `campaign-status` first and refuses to start while it says `RUNNING` (or cannot be asked).
+
+**What stops the day.** A run whose audit or bookings verdict is not PASS stops the script at once, with the run named; so does a fault run with no client failover (clusterctl records it as `ERROR`). Settings a step changed are put back first (the env files; the cluster is left as the failed run left it, so look, then `clusterctl reset`).
 
 **Results** are on the machine the script runs from as soon as a step ends: `results/aws/<step>/<repeat>/` holds clusterctl's own `runs.jsonl`, `summary.md` and a directory per run, and `results/aws/summary.md` is one table across all steps (achieved and confirmed orders per second, p50, p99, p99.9, UNKNOWN orders, audit, bookings, client and Raft failover, availability in a zone outage), rewritten after every step, with the time and the cost so far at $2.30 an hour.
 
@@ -207,8 +217,8 @@ Times are estimates for the Terraform fleet, from the per-run overheads of a reh
 
 | | Step | What runs | Runs | Estimate |
 |---|---|---|---|---|
-| a | `smoke` | `gen`, `push`, `reset`; `status`; `fresh-at-rate` at 300/s for 30 s; one `kill-leader` chaos run; `monitor up` | 2 | 10 min |
-| b | `campaign` | `campaign -detach`, 500 runs of the fault mix at 300/s, on loadgen-1 | 500 | 14 h |
+| a | `smoke` | `gen`, `push`, `reset`; `status`; `fresh-at-rate` at 300/s for 30 s; one `kill-leader` chaos run; `monitor up`; then `campaign -detach` with 3 runs, `campaign-status` until `FINISHED`, `fetch`, and the checks | 5 | 15 min |
+| b | `campaign` | `campaign -detach`, 500 runs of the fault mix at 300/s (`-campaign-runs`), on loadgen-1; fetched and checked on the next start | 500 | 14 h, unattended |
 | c | `bench` | `ramp`; then at 80% of its result: `fresh-at-rate`, `flash`, `cross-shard`; and `users-10k`. 3 repeats each | 18 | 1 h 15 min |
 | d | `faults` | the fault mix, 9 runs, 3 times: kill, pause, partition on a shard and on the coordinator, a zone outage, two controls | 27 | 45 min |
 | e | `coord-timeout` | `gen -set ROUTER_COORD_ATTEMPT_MS=700`; `cross-shard` once with no fault; the fault mix once (it has the pause and the partition of the coordinator); settings restored | 11 | 30 min |
@@ -216,7 +226,7 @@ Times are estimates for the Terraform fleet, from the per-run overheads of a reh
 | g | `scaling` | `shards` (1, 2, 3) and `single-node` (1 against 3 replicas), 3 repeats each; layout restored | 15 | 1 h 10 min |
 | h | `tick` | `tick` (25 against 50 ms), 3 repeats; only with `-optional` | 6 | 25 min |
 
-Steps a and c to g: about 4 h 50 min, about $11. With the campaign overnight: about 19 hours of cluster time, about $45 at $2.30 an hour. Destroying the cluster as soon as the campaign is fetched is what keeps it there.
+Sunday night: 15 minutes at the keyboard, then about 14 hours of campaign. Monday: steps c to g, about 4 h 40 min. Together about 19 hours of cluster time, about $45 at $2.30 an hour; a 300-run campaign saves about 5.5 hours and $13. Destroying the cluster as soon as Monday's last step is done is what keeps it there.
 
 Notes on single steps:
 
@@ -232,7 +242,7 @@ Notes on single steps:
 
 | Step | Screenshot |
 |---|---|
-| a `smoke` | Nodes up (all of them) and Leader and term per shard, as proof the cluster is whole; Prometheus' targets page with every target up |
+| a `smoke` | Nodes up (all of them) and Leader and term per shard, as proof the cluster is whole; Prometheus' targets page with every target up; the three leader changes of the 3-run campaign in Leader and term per shard |
 | b `campaign` | Leader and term per shard and Nodes up over the whole campaign: the staircase of terms and the dips are the faults. Bookings by outcome over the same range |
 | c `bench` | Latency p50/p99/p99.9 and Bookings by outcome over the ramp (the knee is the result); the same two panels for one `fresh-at-rate` run at 80% |
 | d `faults` | One run of each fault, zoomed to about a minute: Leader and term per shard, Router retries and failover time, Bookings by outcome (the gap is the failover). For the zone outage also Nodes up |
@@ -243,7 +253,7 @@ Notes on single steps:
 
 ### Rehearsal
 
-`scripts/aws-day.sh -quick -optional -inventory deploy/aws/inventory.local.yaml -dir results/local/gen -out results/aws-quick` runs every step on one machine in about 50 minutes (42 runs). The detached campaign is the one thing it cannot rehearse: a local inventory has no ssh, so the campaign runs attended there. `clusterctl -dry-run campaign -detach` prints what the real one does.
+`scripts/aws-day.sh -quick -optional -inventory deploy/aws/inventory.local.yaml -dir results/local/gen -out results/aws-quick` runs every step on one machine in under an hour. Detaching is the one thing it cannot rehearse: a local inventory has no ssh, so both campaigns run attended there, with the same checks afterwards. The copy, fetch and status code was run against a real sshd (`TestSSHAgainstARealHost`), and `clusterctl -dry-run campaign -detach` prints what the real one does; the 3-run campaign of the smoke step is the first whole detached campaign.
 
 ## Trying it locally
 

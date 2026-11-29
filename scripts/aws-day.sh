@@ -3,16 +3,19 @@
 # order of importance, using only clusterctl commands and presets. Stop it
 # anywhere (Ctrl-C) and start it again: steps whose results exist are skipped.
 #
-#   scripts/aws-day.sh                                   # the whole day, against deploy/aws/inventory.yaml
-#   scripts/aws-day.sh -campaign-last                    # benchmarks first, the long campaign overnight
-#   scripts/aws-day.sh -from faults                      # do "faults" and everything after it again
-#   scripts/aws-day.sh -only smoke                       # one step
+#   scripts/aws-day.sh                       # the evening before: smoke, then the campaign, detached; returns
+#   scripts/aws-day.sh                       # the next day: fetches and checks the campaign, then steps c to g
+#   scripts/aws-day.sh -campaign-runs 300    # a shorter campaign, if it is late
+#   scripts/aws-day.sh -from faults          # do "faults" and everything after it again
+#   scripts/aws-day.sh -only smoke           # one step
 #   scripts/aws-day.sh -quick -inventory deploy/aws/inventory.local.yaml -dir results/local/gen -out results/aws-quick
 #
 # Steps, most important first:
 #
-#   a  smoke          configure and reset; status; a short load; one leader kill; monitor up
-#   b  campaign       500 chaos runs, detached on loadgen-1; waits for them, then fetches
+#   a  smoke          configure and reset; status; a short load; one leader kill; monitor up;
+#                     then a 3-run detached campaign, waited for, fetched and checked
+#   b  campaign       500 chaos runs (-campaign-runs N), detached on loadgen-1; the script
+#                     returns once it is started, and fetches and checks it on a later start
 #   c  bench          ramp (the highest rate with p99 under 100 ms), then fresh seats at 80%
 #                     of that rate, 10,000 closed-loop users, the flash sale, cross-shard
 #   d  faults         the fault mix: kill, pause and partition the leader of a shard and of
@@ -23,24 +26,33 @@
 #   g  scaling        1, 2 and 3 shards; 1 against 3 replicas
 #   h  tick           Raft tick of 25 against 50 ms (only with -optional)
 #
-# The campaign and the other steps cannot share the cluster: a campaign kills
-# nodes and wipes the data every few runs. So step b waits until the campaign
-# is done (about 14 hours for 500 runs) before step c starts; Ctrl-C while it
-# waits leaves the campaign running, and the next start waits again. With
-# -campaign-last the campaign is started after everything else and the script
-# returns at once; run the script again later to fetch and check it.
+# The campaign runs overnight, before the benchmarks. It and the other steps
+# cannot share the cluster: a campaign kills nodes and wipes the data every
+# few runs. So:
+#
+#   - The full campaign is started only after the smoke step's 3-run detached
+#     campaign has finished, been fetched, and passed: every run PASS, a real
+#     client failover in every fault run, and no nested result directories.
+#     That is the first time detach, campaign-status and fetch run for real.
+#   - Once the full campaign is started the script says when it should be
+#     done (about 100 s a run) and returns. Nothing else runs meanwhile:
+#     every other step refuses while campaign-status says RUNNING.
+#   - The next start begins with campaign-status. RUNNING: it says so and
+#     stops. FINISHED: it fetches and checks the results, then goes on with
+#     step c. DIED (the process is gone with runs missing): it fetches what
+#     there is and stops, with the command that resumes the campaign.
 #
 # Results: <out>/<step>/<repeat>/ (clusterctl's own files: runs.jsonl,
 # summary.md and one directory per run), <out>/summary.md across all steps,
 # rewritten after every step. Everything is on this machine as soon as a step
 # ends: clusterctl fetches each run's files from the load generators itself,
-# and the detached campaign is fetched when it finishes.
+# and a detached campaign is fetched when it has finished.
 #
 # A run that fails its audit or its bookings verdict stops the day at once.
 # Settings a step changes are put back when it ends, also when it fails.
 #
 # Needs: bash, Docker (to build clusterctl when bin/clusterctl is missing),
-# python3 for the summary. docs/aws.md, "Measurement day", has the times.
+# python3 for the checks and the summary. docs/aws.md, "Measurement day".
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -52,7 +64,7 @@ QUICK=0
 FROM=""
 ONLY=""
 OPTIONAL=0
-CAMPAIGN_LAST=0
+CAMPAIGN_RUNS=""                     # -campaign-runs; default 500 (3 with -quick)
 COPY_KEY=0
 RATE=""                              # fixed-rate steps; default: 80% of the ramp's result
 SEATS=${SEATS:-}                     # dataset size; default 1,000,000 (69,200 with -quick)
@@ -60,9 +72,11 @@ SEED=${SEED:-20261130}
 COST_PER_HOUR=${COST_PER_HOUR:-2.30}
 READS_RATE_CAP=${READS_RATE_CAP:-500}
 CAMPAIGN_NAME=${CAMPAIGN_NAME:-day}
-WAIT_EVERY=${WAIT_EVERY:-300}        # seconds between looks at the detached campaign
+SMOKE_CAMPAIGN_RUNS=3                # the detached campaign that ends the smoke step
+SMOKE_WAIT=${SMOKE_WAIT:-30}         # seconds between looks at it
+SECONDS_PER_RUN=${SECONDS_PER_RUN:-100} # of a campaign run, for the estimate of when it ends
 
-usage() { sed -n '2,45p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,57p' "$0" | sed 's/^# \{0,1\}//'; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -73,7 +87,7 @@ while [ $# -gt 0 ]; do
     -from) FROM=$2; shift 2 ;;
     -only) ONLY=$2; shift 2 ;;
     -optional) OPTIONAL=1; shift ;;
-    -campaign-last) CAMPAIGN_LAST=1; shift ;;
+    -campaign-runs) CAMPAIGN_RUNS=$2; shift 2 ;;
     -copy-key) COPY_KEY=1; shift ;;
     -rate) RATE=$2; shift 2 ;;
     -seats) SEATS=$2; shift 2 ;;
@@ -87,17 +101,22 @@ done
 if [ "$QUICK" = 1 ]; then
   # A rehearsal: every step, as short as clusterctl allows. A chaos run is
   # never shorter than 35 s of load, whatever -duration says.
-  REPEATS=1; DURATION=10s; SMOKE_DURATION=10s; CAMPAIGN_RUNS=3; MIX_RUNS=9; QUICK_RATE_CAP=300
+  REPEATS=1; DURATION=10s; SMOKE_DURATION=10s; MIX_RUNS=9; QUICK_RATE_CAP=300
+  CAMPAIGN_RUNS=${CAMPAIGN_RUNS:-3}
 else
-  REPEATS=3; DURATION=60s; SMOKE_DURATION=30s; CAMPAIGN_RUNS=500; MIX_RUNS=9; QUICK_RATE_CAP=0
+  REPEATS=3; DURATION=60s; SMOKE_DURATION=30s; MIX_RUNS=9; QUICK_RATE_CAP=0
+  CAMPAIGN_RUNS=${CAMPAIGN_RUNS:-500}
   SEATS=${SEATS:-1000000}
 fi
+case "$CAMPAIGN_RUNS" in
+  '' | *[!0-9]* | 0) echo "aws-day: -campaign-runs wants a positive number, got '$CAMPAIGN_RUNS'" >&2; exit 2 ;;
+esac
 SMOKE_RATE=300
 FAULT_RATE=300
 
 LOCAL=0
 if grep -qE '^executor:[[:space:]]*local' "$INVENTORY" 2>/dev/null; then
-  LOCAL=1 # one machine: no ssh, so nothing can be detached; the campaign runs attended
+  LOCAL=1 # one machine: no ssh, so nothing can be detached; the campaigns run attended
 fi
 LEAD=15s
 if [ "$LOCAL" = 1 ]; then LEAD=6s; fi
@@ -114,7 +133,6 @@ for cand in python3 python; do
 done
 
 STEPS=(smoke campaign bench faults coord-timeout ab scaling tick)
-if [ "$CAMPAIGN_LAST" = 1 ]; then STEPS=(smoke bench faults coord-timeout ab scaling tick campaign); fi
 
 step_name() { # a letter or a name -> the name
   case "$1" in
@@ -186,7 +204,7 @@ restore_config() { # put the settings and the layout back to the day's own
 trap 'restore_config || true' EXIT
 
 mkdir -p "$OUT"
-printf '%s\n' smoke-bench smoke-chaos campaign ramp fresh users-10k flash cross-shard faults \
+printf '%s\n' smoke-bench smoke-chaos smoke-campaign campaign ramp fresh users-10k flash cross-shard faults \
   coord-700-load coord-700-faults pipeline-ab follower-reads shards single-node tick >"$OUT/.steps"
 
 write_summary() {
@@ -213,14 +231,59 @@ fresh_dir() { # <dir>: a place for a run that starts over; what was there is kep
   mkdir -p "$(dirname "$1")"
 }
 
-guard_campaign() { # the detached campaign owns the cluster while it runs
+# campaign_state <name>: RUNNING, FINISHED or DIED as campaign-status reports
+# it, or UNKNOWN if the host could not be asked. The whole report is left in
+# <out>/.campaign-status.
+campaign_state() {
+  local out
+  if ! out=$(ctl campaign-status -name "$1" 2>&1); then
+    printf '%s\n' "$out" >"$OUT/.campaign-status"
+    echo UNKNOWN
+    return 0
+  fi
+  printf '%s\n' "$out" >"$OUT/.campaign-status"
+  out=$(printf '%s\n' "$out" | sed -n 's/^state: \([A-Z]*\).*/\1/p' | head -n 1)
+  echo "${out:-UNKNOWN}"
+}
+
+runs_left() { # from the last report: runs asked for minus runs done (0 if not known)
+  awk '/^runs: / { n = ($4 ~ /^[0-9]+$/) ? $4 - $2 : 0; print (n > 0 ? n : 0); exit }' "$OUT/.campaign-status" 2>/dev/null || echo 0
+}
+
+finish_time() { # <runs>: when that many campaign runs should be done
+  local secs=$(($1 * SECONDS_PER_RUN)) at
+  at=$(($(date +%s) + secs))
+  printf '%s (about %s from now, at %s s a run)' \
+    "$(date -d "@$at" '+%a %H:%M' 2>/dev/null || date -r "$at" '+%a %H:%M' 2>/dev/null || echo '?')" "$(hms "$secs")" "$SECONDS_PER_RUN"
+}
+
+guard_campaign() { # a detached campaign owns the cluster while it runs
+  local state
   if [ "$LOCAL" = 1 ] || [ ! -f "$OUT/campaign/1/.started" ] || [ -f "$OUT/campaign/1/.done" ]; then return 0; fi
-  if ctl campaign-status -name "$CAMPAIGN_NAME" 2>/dev/null | grep -q 'state: RUNNING'; then
-    loud "The detached campaign '$CAMPAIGN_NAME' is still running on the cluster." \
-      "A benchmark now would wipe its data and both would be worthless." \
-      "Wait for it (scripts/aws-day.sh -only campaign) and start this step again."
+  state=$(campaign_state "$CAMPAIGN_NAME")
+  if [ "$state" = RUNNING ] || [ "$state" = UNKNOWN ]; then
+    sed -n '1,3p' "$OUT/.campaign-status" >&2
+    loud "The detached campaign '$CAMPAIGN_NAME' is $state on the cluster: this step was not started." \
+      "A benchmark now would wipe its data, and both would be worthless." \
+      "Start the script again when campaign-status says FINISHED: it fetches and checks" \
+      "the campaign first, and then goes on from here."
     exit 1
   fi
+}
+
+# check_campaign <dir> <what>: every run passed, every fault run has a real
+# client-side failover, and the fetched directory is not nested.
+check_campaign() {
+  local out rc=0
+  check_runs "$1" "$2"
+  if [ -z "$PY" ]; then return 0; fi
+  out=$(py campaign-check "$1") || rc=$?
+  if [ "$rc" != 0 ]; then
+    local lines=() line
+    while IFS= read -r line; do lines+=("$line"); done <<<"$out"
+    stop_day "$2: the results are not usable" "${lines[@]}"
+  fi
+  echo "$out"
 }
 
 # bench_step <step> <preset> [bench flags]: REPEATS runs of a preset, one
@@ -293,6 +356,57 @@ step_smoke() {
   mix_one smoke-chaos 1 -faults kill-leader
   say "monitor up"
   ctl monitor up
+  smoke_campaign
+}
+
+# smoke_campaign: three runs of the campaign, detached, waited for, fetched
+# and checked. It is what proves detach, campaign-status and fetch before the
+# long campaign is trusted to them.
+smoke_campaign() {
+  local dir="$OUT/smoke-campaign/1" name="$CAMPAIGN_NAME-smoke" state rc=0 waited=0
+  local limit=$((SMOKE_CAMPAIGN_RUNS * SECONDS_PER_RUN * 4))
+  if [ -f "$dir/.done" ]; then echo "smoke-campaign: results exist, skipped"; return 0; fi
+  mkdir -p "$dir"
+  if [ "$LOCAL" = 1 ]; then
+    # No ssh on one machine, so it cannot be detached; the runs are the same.
+    say "smoke-campaign: $SMOKE_CAMPAIGN_RUNS runs, attended (a local inventory cannot detach)"
+    ctl campaign -runs "$SMOKE_CAMPAIGN_RUNS" -seed $((SEED + 7)) -rate "$FAULT_RATE" -lead "$LEAD" -name "$name" -out "$dir" || rc=$?
+    if [ "$rc" != 0 ] && [ ! -s "$dir/runs.jsonl" ]; then stop_day "smoke-campaign: clusterctl campaign failed (exit $rc) before any run finished"; fi
+  else
+    if [ ! -f "$dir/.started" ]; then
+      say "smoke-campaign: $SMOKE_CAMPAIGN_RUNS runs, detached on the first load generator host"
+      local key=()
+      if [ "$COPY_KEY" = 1 ]; then key=(-copy-key); fi
+      ctl campaign -detach ${key[@]+"${key[@]}"} -name "$name" -runs "$SMOKE_CAMPAIGN_RUNS" -seed $((SEED + 7)) -rate "$FAULT_RATE"
+      date >"$dir/.started"
+      echo "it should be done at $(finish_time "$SMOKE_CAMPAIGN_RUNS")"
+    fi
+    while true; do
+      state=$(campaign_state "$name")
+      sed -n '1,3p' "$OUT/.campaign-status"
+      case "$state" in
+        FINISHED) break ;;
+        RUNNING)
+          if [ "$waited" -ge "$limit" ]; then
+            stop_day "smoke-campaign: still RUNNING after $(hms "$waited"), four times what $SMOKE_CAMPAIGN_RUNS runs should take" \
+              "Look at it: $CLUSTERCTL -inventory $INVENTORY -dir $GEN campaign-status -name $name"
+          fi
+          sleep "$SMOKE_WAIT"
+          waited=$((waited + SMOKE_WAIT))
+          ;;
+        *)
+          cat "$OUT/.campaign-status" >&2
+          stop_day "smoke-campaign: campaign-status says $state before its $SMOKE_CAMPAIGN_RUNS runs were done" \
+            "The full campaign was NOT started. The report is above and in $OUT/.campaign-status."
+          ;;
+      esac
+    done
+    say "smoke-campaign: finished; fetching"
+    ctl fetch -name "$name" -to "$dir"
+  fi
+  check_campaign "$dir" "smoke-campaign"
+  touch "$dir/.done"
+  write_summary
 }
 
 # The smoke runs are one repeat each, whatever REPEATS is.
@@ -300,8 +414,12 @@ bench_one() { local r=$REPEATS; REPEATS=1; bench_step "$@"; REPEATS=$r; }
 mix_one() { local r=$REPEATS; REPEATS=1; mix_step "$@"; REPEATS=$r; }
 
 step_campaign() {
-  local dir="$OUT/campaign/1" status
+  local dir="$OUT/campaign/1" state left
   if [ -f "$dir/.done" ]; then echo "campaign: results exist, skipped"; return 0; fi
+  if [ ! -f "$OUT/smoke-campaign/1/.done" ]; then
+    stop_day "campaign: not started, because the smoke step's $SMOKE_CAMPAIGN_RUNS-run campaign has not passed" \
+      "Run the smoke step first: scripts/aws-day.sh -only smoke"
+  fi
   mkdir -p "$dir"
   if [ "$LOCAL" = 1 ]; then
     # No ssh on one machine, so it cannot be detached; the runs are the same.
@@ -309,7 +427,7 @@ step_campaign() {
     local rc=0
     ctl campaign -runs "$CAMPAIGN_RUNS" -seed "$SEED" -rate "$FAULT_RATE" -lead "$LEAD" -name "$CAMPAIGN_NAME" -out "$dir" || rc=$?
     if [ "$rc" != 0 ] && [ ! -s "$dir/runs.jsonl" ]; then stop_day "campaign: clusterctl campaign failed (exit $rc) before any run finished"; fi
-    check_runs "$dir" "campaign"
+    check_campaign "$dir" "campaign"
     touch "$dir/.done"
     return 0
   fi
@@ -318,28 +436,35 @@ step_campaign() {
     local key=()
     if [ "$COPY_KEY" = 1 ]; then key=(-copy-key); fi
     ctl campaign -detach ${key[@]+"${key[@]}"} -name "$CAMPAIGN_NAME" -runs "$CAMPAIGN_RUNS" -seed "$SEED" -rate "$FAULT_RATE"
-    date >"$dir/.started"
+    echo "$CAMPAIGN_RUNS" >"$dir/.started"
+    echo "Started $(date '+%a %H:%M'). It should be done at $(finish_time "$CAMPAIGN_RUNS")."
     echo "Check it:  $CLUSTERCTL -inventory $INVENTORY -dir $GEN campaign-status -name $CAMPAIGN_NAME"
-    echo "Fetch it:  $CLUSTERCTL -inventory $INVENTORY -dir $GEN fetch -name $CAMPAIGN_NAME -to $dir"
   fi
-  while true; do
-    status=$(ctl campaign-status -name "$CAMPAIGN_NAME" 2>&1) || true
-    if ! printf '%s\n' "$status" | grep -q 'state: RUNNING'; then break; fi
-    printf '%s\n' "$status" | sed -n '1,12p'
-    if [ "$CAMPAIGN_LAST" = 1 ]; then
-      loud "The campaign is running on the cluster and will be for hours." \
-        "DO NOT destroy the cluster yet. When campaign-status says it is not running," \
-        "run scripts/aws-day.sh -campaign-last again: it fetches and checks the results."
+  state=$(campaign_state "$CAMPAIGN_NAME")
+  sed -n '1,3p' "$OUT/.campaign-status"
+  case "$state" in
+    FINISHED)
+      say "campaign: finished; fetching"
+      ctl fetch -name "$CAMPAIGN_NAME" -to "$dir"
+      check_campaign "$dir" "campaign"
+      touch "$dir/.done"
+      ;;
+    RUNNING)
+      left=$(runs_left)
+      loud "The campaign is RUNNING on the cluster; $left run(s) to go, done at about $(finish_time "$left")." \
+        "Nothing else runs until it has finished, and the cluster must stay up." \
+        "Then start this script again: it fetches and checks the campaign and goes on with step c."
       CAMPAIGN_PENDING=1
-      return 0
-    fi
-    echo "campaign still running; the cluster is its own until it ends. Looking again in ${WAIT_EVERY}s (Ctrl-C leaves it running)."
-    sleep "$WAIT_EVERY"
-  done
-  say "campaign: finished; fetching"
-  ctl fetch -name "$CAMPAIGN_NAME" -to "$dir"
-  check_runs "$dir" "campaign"
-  touch "$dir/.done"
+      ;;
+    *)
+      cat "$OUT/.campaign-status" >&2
+      ctl fetch -name "$CAMPAIGN_NAME" -to "$dir" || true
+      stop_day "campaign: campaign-status says $state: its process is gone and runs are missing" \
+        "What it recorded is in $dir. To carry on where it stopped (same name and seed):" \
+        "  $CLUSTERCTL -inventory $INVENTORY -dir $GEN campaign -detach -name $CAMPAIGN_NAME -runs $(cat "$dir/.started") -seed $SEED -rate $FAULT_RATE" \
+        "and start this script again when campaign-status says FINISHED."
+      ;;
+  esac
 }
 
 step_bench() {
@@ -421,6 +546,20 @@ fi
 
 echo "inventory $INVENTORY, results in $OUT, $REPEATS repeat(s) of $DURATION, seed $SEED; steps: ${STEPS[*]}"
 CAMPAIGN_PENDING=0
+# A start after the campaign was detached begins with how it is doing. While
+# it runs, that is all: nothing on the cluster is touched.
+if [ "$LOCAL" = 0 ] && [ -f "$OUT/campaign/1/.started" ] && [ ! -f "$OUT/campaign/1/.done" ]; then
+  say "the detached campaign '$CAMPAIGN_NAME'"
+  first=$(campaign_state "$CAMPAIGN_NAME")
+  sed -n '1,3p' "$OUT/.campaign-status"
+  if [ "$first" = RUNNING ]; then
+    left=$(runs_left)
+    loud "The campaign is still RUNNING; $left run(s) to go, done at about $(finish_time "$left")." \
+      "Nothing was touched. Start this script again when it has finished." \
+      "DO NOT destroy or stop the cluster meanwhile."
+    exit 0
+  fi
+fi
 day_start=$SECONDS
 skipping=0
 if [ -n "$FROM" ]; then skipping=1; fi
@@ -433,7 +572,7 @@ for step in "${STEPS[@]}"; do
   if [ -n "$FROM" ]; then
     # -from: this step and the later ones start over; their results are kept aside.
     case "$step" in
-      smoke) redo="smoke-bench smoke-chaos" ;;
+      smoke) redo="smoke-bench smoke-chaos" ;; # its campaign is resumed, like the long one
       campaign) redo="" ;; # a campaign is resumed, never started over
       bench) redo="ramp fresh users-10k flash cross-shard" ;;
       faults) redo="faults" ;;
@@ -465,6 +604,7 @@ for step in "${STEPS[@]}"; do
   write_summary
   printf '\n-- step %s took %s; the day so far %s (this session %s); about $%s at $%s an hour\n' \
     "$step" "$(hms "$took")" "$(hms "$total")" "$(hms $((SECONDS - day_start)))" "$(cost "$total")" "$COST_PER_HOUR"
+  if [ "$CAMPAIGN_PENDING" = 1 ]; then break; fi # the cluster is the campaign's until it ends
 done
 
 write_summary
@@ -475,8 +615,11 @@ if [ -f "$OUT/summary.md" ]; then
   echo "summary: $OUT/summary.md"
 fi
 if [ "$CAMPAIGN_PENDING" = 1 ]; then
-  loud "The detached campaign is still running: DO NOT destroy the cluster yet." \
-    "Later: scripts/aws-day.sh -campaign-last   (fetches and checks it)"
+  loud "The detached campaign is running: DO NOT destroy or stop the cluster." \
+    "It costs about \$$COST_PER_HOUR an hour meanwhile. When it has finished:" \
+    "  scripts/aws-day.sh    (the same arguments; fetches and checks it, then steps c to g)"
+elif [ -n "$ONLY" ]; then
+  echo "step $ONLY done; the other steps were not asked for (-only)."
 else
   loud "Done. The cluster costs about \$$COST_PER_HOUR an hour while it is up:" \
     "  cd deploy/aws/terraform && terraform destroy" \
