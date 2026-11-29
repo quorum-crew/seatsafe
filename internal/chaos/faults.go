@@ -121,6 +121,10 @@ type Fault struct {
 	Targets     []string // compose services affected
 	Detail      string   // e.g. "delay 120ms±30ms"
 	Zone        string   // az-outage: the zone that was taken down
+	// At is when the fault's command was started, on this tool's clock:
+	// the fault time that the client-side failover is measured from. Zero
+	// for a fault with no command (none).
+	At time.Time
 
 	heal func(ctx context.Context) error
 }
@@ -274,6 +278,7 @@ func (in *Injector) InjectAt(ctx context.Context, kind Kind, target Target) (*Fa
 		}
 		// Done during Inject: one node at a time, each back before the next,
 		// so the shard never loses its quorum.
+		f.At = time.Now()
 		for _, svc := range f.Targets {
 			if _, err := in.C.Docker.Run(ctx, "restart", "-t", "0", in.C.Container(svc)); err != nil {
 				return f, err
@@ -290,6 +295,7 @@ func (in *Injector) InjectAt(ctx context.Context, kind Kind, target Target) (*Fa
 func (in *Injector) kill(ctx context.Context, f *Fault, services ...string) error {
 	if r := in.C.Remote; r != nil {
 		f.heal = func(ctx context.Context) error { return r.Start(ctx, services) }
+		f.At = time.Now()
 		return r.Kill(ctx, services)
 	}
 	var containers []string
@@ -300,6 +306,7 @@ func (in *Injector) kill(ctx context.Context, f *Fault, services ...string) erro
 		_, err := in.C.Docker.Run(ctx, append([]string{"start"}, containers...)...)
 		return err
 	}
+	f.At = time.Now()
 	_, err := in.C.Docker.Run(ctx, append([]string{"kill", "-s", "KILL"}, containers...)...)
 	return err
 }
@@ -307,6 +314,7 @@ func (in *Injector) kill(ctx context.Context, f *Fault, services ...string) erro
 func (in *Injector) pause(ctx context.Context, f *Fault, svc string) error {
 	if r := in.C.Remote; r != nil {
 		f.heal = func(ctx context.Context) error { return r.Unpause(ctx, svc) }
+		f.At = time.Now()
 		return r.Pause(ctx, svc)
 	}
 	c := in.C.Container(svc)
@@ -317,6 +325,7 @@ func (in *Injector) pause(ctx context.Context, f *Fault, svc string) error {
 		}
 		return err
 	}
+	f.At = time.Now()
 	_, err := in.C.Docker.Run(ctx, "pause", c)
 	return err
 }
@@ -324,6 +333,7 @@ func (in *Injector) pause(ctx context.Context, f *Fault, svc string) error {
 func (in *Injector) isolate(ctx context.Context, f *Fault, svc string) error {
 	if r := in.C.Remote; r != nil {
 		f.heal = func(ctx context.Context) error { return r.Rejoin(ctx, svc) }
+		f.At = time.Now()
 		return r.Partition(ctx, svc)
 	}
 	c, net := in.C.Container(svc), in.C.Network()
@@ -335,6 +345,7 @@ func (in *Injector) isolate(ctx context.Context, f *Fault, svc string) error {
 		}
 		return err
 	}
+	f.At = time.Now()
 	_, err := in.C.Docker.Run(ctx, "network", "disconnect", net, c)
 	return err
 }
@@ -351,6 +362,7 @@ func (in *Injector) delay(ctx context.Context, f *Fault, delay, jitter time.Dura
 		}
 		return first
 	}
+	f.At = time.Now()
 	for _, svc := range f.Targets {
 		_, err := in.C.Docker.Run(ctx, "exec", "--privileged", in.C.Container(svc), "tc", "qdisc", "add", "dev", "eth0", "root",
 			"netem", "delay", ms(delay), ms(jitter))

@@ -21,25 +21,35 @@ import (
 // an ssh connection per node, and on Docker Desktop that alone is about half
 // a second.
 //
-//   - Raft side: from when the group's other nodes last heard from the old
-//     leader (seatsafe_raft_previous_leader_heard_seconds) to when the last
-//     of them learned of the new one (seatsafe_raft_leader_since_seconds),
-//     both stamped by the nodes themselves and read once, near the end of
-//     the fault. The leader sends a heartbeat every tick (25 ms), so the
-//     start is within a tick of the fault, whatever the fault is. (Docker's
-//     events are no substitute: a network disconnect's event comes when
-//     the disconnect has finished, which on Docker Desktop can be after the
-//     new leader is in place.) Clocks: one machine's on the local cluster;
-//     on AWS, the hosts' NTP-disciplined clocks (see ClockReport).
-//   - Client side: from the load generator's history, the order touching
-//     the group, in flight when the old leader was last heard from or first
-//     sent after that during the fault, that waited longest: from its first
-//     attempt to its answer, retries with the same request_id on other
-//     routers included. It is leader_recovery_seconds (first failed attempt
-//     to the next answer) seen one hop further out, taken per order, so that
-//     a router that recovers late is not hidden by one that recovers early.
-//     Its resolution is the spacing of the group's orders before it
-//     (ClientFailover.Spacing).
+// The fault time is when this tool started the fault's command (Fault.At),
+// on its own clock.
+//
+//   - Client side, reported first: from the load generator's history, among
+//     the orders touching the group whose first attempt began within
+//     ClientWindow (2 s) after the fault time, the one that waited longest:
+//     from its first attempt to its answer, retries with the same request_id
+//     on other routers included. The command takes a moment to act, so the
+//     orders in flight when the leader actually goes began after the fault
+//     time and are in the window. It is leader_recovery_seconds (first
+//     failed attempt to the next answer) seen one hop further out, taken per
+//     order, so that a router that recovers late is not hidden by one that
+//     recovers early. Its resolution is the spacing of the group's orders
+//     before it (ClientFailover.Spacing).
+//   - Raft side, reported second: from when the group's other nodes last
+//     heard from the old leader (seatsafe_raft_previous_leader_heard_seconds)
+//     to when the last of them learned of the new one
+//     (seatsafe_raft_leader_since_seconds), both stamped by the nodes
+//     themselves and read once, near the end of the fault. The leader sends
+//     a heartbeat every tick (25 ms), so the start is within a tick of the
+//     leader going, whatever the fault is. (Docker's events are no
+//     substitute: a network disconnect's event comes when the disconnect
+//     has finished, which on Docker Desktop can be after the new leader is
+//     in place.) Clocks: one machine's on the local cluster; on AWS, the
+//     hosts' NTP-disciplined clocks (see ClockReport).
+
+// ClientWindow is how long after the fault time an order's first attempt
+// may begin and still count for the client-side failover.
+const ClientWindow = 2 * time.Second
 
 // RaftFailover is a group's failover as its nodes recorded it.
 type RaftFailover struct {
@@ -128,8 +138,8 @@ func (c *Cluster) raftFailover(ctx context.Context, group int, exclude []string,
 // ClientFailover is a group's failover as the load generator saw it.
 type ClientFailover struct {
 	// D is how long the order that waited longest waited: from its first
-	// attempt to its answer; -1 if no order of the group was sent during
-	// the fault. Start is its first attempt (history time base).
+	// attempt to its answer; -1 if no order of the group was first sent in
+	// the window. Start is its first attempt (history time base).
 	D     time.Duration
 	Start int64
 	// StartUnixNs is Start on the wall clock (set by clientFailovers).
@@ -137,8 +147,8 @@ type ClientFailover struct {
 	// Spacing is the longest time between two orders of the group being
 	// first sent, in the second before Start: the client's resolution.
 	Spacing time.Duration
-	// Orders is how many orders of the group were first sent during the
-	// fault, and Unanswered how many of them got no answer at all (each
+	// Orders is how many orders of the group were first sent in the
+	// window, and Unanswered how many of them got no answer at all (each
 	// counts with its last attempt's return, a lower bound).
 	Orders, Unanswered int
 }
@@ -184,11 +194,12 @@ func shardOf(m *shardmap.Map, seat string) int {
 	return int(sh)
 }
 
-// MeasureClientFailover finds, among the orders touching a group that were
-// in flight at from or first sent in [from, to) (ns in the history's time
-// base), the one that waited longest from its first attempt to its answer
-// (the return of its first OK attempt, or of its last attempt if none was
-// OK).
+// MeasureClientFailover finds, among the orders touching a group whose first
+// attempt began in [from, to) (ns in the history's time base; from is the
+// fault time and to is ClientWindow later), the one that waited longest from
+// its first attempt to its answer (the return of its first OK attempt, or of
+// its last attempt if none was OK). An order first sent before from does not
+// count, however long it waited.
 func MeasureClientFailover(attempts []loadgen.Attempt, touches func(loadgen.Attempt) bool, from, to int64) ClientFailover {
 	cf := ClientFailover{D: -1, Spacing: -1}
 	type order struct {
@@ -217,8 +228,7 @@ func MeasureClientFailover(attempts []loadgen.Attempt, touches func(loadgen.Atte
 		if !o.ok {
 			end = o.last
 		}
-		// First sent during the fault, or in flight when it began.
-		if o.first >= to || (o.first < from && end <= from) {
+		if o.first < from || o.first >= to {
 			continue
 		}
 		cf.Orders++
@@ -247,8 +257,10 @@ func MeasureClientFailover(attempts []loadgen.Attempt, touches func(loadgen.Atte
 }
 
 // clientFailovers measures the client-side failover of each group in groups
-// from the history in dir, for a fault between from and to (wall clock).
-func clientFailovers(dir, shardMap string, groups []int, from, to time.Time) (map[int]ClientFailover, error) {
+// from the history in dir, for a fault whose command was started at fault
+// (wall clock).
+func clientFailovers(dir, shardMap string, groups []int, fault time.Time) (map[int]ClientFailover, error) {
+	from, to := fault, fault.Add(ClientWindow)
 	var sum struct {
 		Started int64 `json:"started_unix_ns"`
 	}

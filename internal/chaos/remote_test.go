@@ -380,7 +380,7 @@ func TestRemoteCampaign(t *testing.T) {
 		t.Fatalf("calls:\n%s", did)
 	}
 	s := Summarize(results)
-	for _, want := range []string{"| az-outage | 1 | 1 | 0 | 0 |", "Zone outages", "- run 1: zone " + az.Zone + " down; failover per group: coordinator ", "availability during the outage: 100.0% of "} {
+	for _, want := range []string{"| az-outage | 1 | 1 | 0 | 0 |", "Zone outages", "- run 1: zone " + az.Zone + " down; failover per group (client, then Raft): coordinator ", "availability during the outage: 100.0% of "} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("summary is missing %q:\n%s", want, s)
 		}

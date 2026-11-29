@@ -492,7 +492,7 @@ func (c *Ctl) saveNodeMetrics(ctx context.Context, dir string) {
 var benchColumns = [][2]string{
 	{"max_sustainable_per_s", "Max sustainable /s"}, {"achieved_per_s", "Achieved /s"}, {"confirmed_orders_per_s", "Confirmed orders /s"},
 	{"confirmed_seats_per_s", "Confirmed seats /s"}, {"p50_ms", "p50 ms"}, {"p99_ms", "p99 ms"}, {"p99_9_ms", "p99.9 ms"}, {"max_ms", "Max ms"},
-	{"conflict_pct", "Conflict %"}, {"unknown_orders", "UNKNOWN orders"}, {"failover_s", "Failover (Raft) s"}, {"client_failover_s", "Failover (client) s"}, {"recovery_s", "Recovery s"},
+	{"conflict_pct", "Conflict %"}, {"unknown_orders", "UNKNOWN orders"}, {"client_failover_s", "Failover (client) s"}, {"failover_s", "Failover (Raft) s"}, {"recovery_s", "Recovery s"},
 	{"availability_pct", "Availability in the outage %"}, {"elections", "Elections"},
 	{"cpu_storage_max_pct", "Storage CPU, busiest host %"}, {"cpu_router_max_pct", "Router CPU, busiest host %"}, {"cpu_loadgen_max_pct", "Loadgen CPU, busiest host %"},
 }
