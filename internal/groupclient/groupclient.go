@@ -174,6 +174,23 @@ func (g *Group) Leader() string {
 	return g.leader
 }
 
+// Addrs returns the addresses of the group's nodes, in the order given to New.
+func (g *Group) Addrs() []string { return append([]string(nil), g.addrs...) }
+
+// CallNode runs rpc once against the node at addr, whatever its role, with
+// the attempt timeout. It does not retry, follow a redirect, or touch the
+// cached leader and the failover metrics: the caller decides what an error
+// means. It is for reads that a follower may answer.
+func (g *Group) CallNode(ctx context.Context, addr string, rpc RPC) error {
+	cc, ok := g.conns[addr]
+	if !ok {
+		return status.Errorf(codes.InvalidArgument, "groupclient: %s is not a node of group %s", addr, g.name)
+	}
+	actx, cancel := context.WithTimeout(ctx, g.cfg.AttemptTimeout)
+	defer cancel()
+	return rpc(actx, cc)
+}
+
 // Close closes every connection.
 func (g *Group) Close() error {
 	var errs []error

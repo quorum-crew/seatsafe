@@ -499,3 +499,58 @@ func TestNewErrors(t *testing.T) {
 		t.Fatal(g.Name())
 	}
 }
+
+// CallNode asks exactly the node it is given, once: no retry, no redirect,
+// and nothing changes in the cached leader or the failover metrics.
+func TestCallNodeAsksOneNodeOnce(t *testing.T) {
+	g := newTestGroup(t, 3, Config{AttemptTimeout: 50 * time.Millisecond})
+	g.nodes[0].set(nil, role(leaderRole, 1, ""))
+	if _, err := g.book(ctxFor(t, time.Second)); err != nil { // n0 is now the cached leader
+		t.Fatal(err)
+	}
+	if got := g.Addrs(); len(got) != 3 || got[0] != "n0:7000" || got[2] != "n2:7000" {
+		t.Fatalf("Addrs = %v", got)
+	}
+	on := func(addr string) (string, error) {
+		var resp *seatsafev1.BookSeatsResponse
+		err := g.CallNode(ctxFor(t, time.Second), addr, func(ctx context.Context, cc grpc.ClientConnInterface, opts ...grpc.CallOption) error {
+			var err error
+			resp, err = seatsafev1.NewShardServiceClient(cc).Book(ctx, &seatsafev1.ShardBookRequest{RequestId: "r"}, opts...)
+			return err
+		})
+		return resp.GetOrderId(), err
+	}
+	// A follower answers: the answer is its own.
+	if got, err := on("n2:7000"); err != nil || got != "n2:7000" {
+		t.Fatalf("n2 answered %q, %v", got, err)
+	}
+	// A node that redirects is not followed, one that is down is not retried,
+	// and one that hangs costs one attempt timeout.
+	g.nodes[1].set(redirectTo("n0:7000"), nil)
+	if _, err := on("n1:7000"); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("redirecting node: %v, want FailedPrecondition returned as is", err)
+	}
+	g.nodes[1].set(refuse(codes.Unavailable), nil)
+	if _, err := on("n1:7000"); status.Code(err) != codes.Unavailable {
+		t.Fatalf("down node: %v, want Unavailable returned as is", err)
+	}
+	g.nodes[1].set(func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }, nil)
+	start := time.Now()
+	if _, err := on("n1:7000"); status.Code(err) != codes.DeadlineExceeded || time.Since(start) > 500*time.Millisecond {
+		t.Fatalf("hanging node: %v after %v, want DeadlineExceeded after the 50ms attempt timeout", err, time.Since(start))
+	}
+	if _, err := on("elsewhere:7000"); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("unknown node: %v", err)
+	}
+	if n1, n0 := g.nodes[1].calls.Load(), g.nodes[0].calls.Load(); n1 != 3 || n0 != 1 {
+		t.Fatalf("n1 got %d calls and n0 %d; want 3 (one per CallNode) and 1 (the first booking)", n1, n0)
+	}
+	if g.Leader() != "n0:7000" || g.m.LeaderChanges.Value("g") != 0 || g.m.LeaderRecovery.Count("g") != 0 {
+		t.Fatalf("CallNode touched the leader cache or the failover metrics: leader %q", g.Leader())
+	}
+	for _, r := range Reasons {
+		if v := g.m.Retries.Value("g", r); v != 0 {
+			t.Fatalf("CallNode counted %v retries (%s)", v, r)
+		}
+	}
+}
