@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/quorum-crew/seatsafe/internal/inventory"
 )
@@ -39,6 +40,23 @@ type SSH struct {
 	// Private makes it connect to the hosts' private addresses, for when it
 	// runs inside the cluster's network (on a load generator host).
 	Private bool
+
+	// program runs ssh or scp; nil means the real ones. Tests replace it.
+	program func(ctx context.Context, name string, args ...string) (string, error)
+}
+
+func (s SSH) call(ctx context.Context, name string, args ...string) (string, error) {
+	if s.program != nil {
+		return s.program(ctx, name, args...)
+	}
+	return run(ctx, nil, name, args...)
+}
+
+// partSeq numbers the temporary paths of copies in flight.
+var partSeq atomic.Int64
+
+func partName(path string) string {
+	return fmt.Sprintf("%s.part-%d-%d", strings.TrimRight(path, "/"), os.Getpid(), partSeq.Add(1))
 }
 
 func (s SSH) addr(h inventory.Host) string {
@@ -54,20 +72,66 @@ func (s SSH) options() []string {
 }
 
 func (s SSH) Run(ctx context.Context, h inventory.Host, cmd string) (string, error) {
-	return run(ctx, nil, "ssh", append(s.options(), s.User+"@"+s.addr(h), "--", cmd)...)
+	return s.call(ctx, "ssh", append(s.options(), s.User+"@"+s.addr(h), "--", cmd)...)
 }
 
+// Copy copies a local file to the path remote, or the contents of a local
+// directory into the directory remote, which is made if it is missing.
+//
+// scp -r must never be given a directory as its target that may exist: it
+// then puts the source inside it (a/b becomes a/b/b). So a directory goes
+// to a path that does not exist, and its contents are moved from there.
 func (s SSH) Copy(ctx context.Context, h inventory.Host, local, remote string) error {
-	_, err := run(ctx, nil, "scp", append(append([]string{"-r", "-q"}, s.options()...), local, s.User+"@"+s.addr(h)+":"+remote)...)
+	st, err := os.Stat(local)
+	if err != nil {
+		return err
+	}
+	to := s.User + "@" + s.addr(h) + ":"
+	if !st.IsDir() {
+		_, err := s.call(ctx, "scp", append(append([]string{"-q"}, s.options()...), local, to+remote)...)
+		return err
+	}
+	part := partName(remote)
+	if _, err := s.Run(ctx, h, "rm -rf "+shq(part)); err != nil {
+		return err
+	}
+	if _, err := s.call(ctx, "scp", append(append([]string{"-r", "-q"}, s.options()...), local, to+part)...); err != nil {
+		return err
+	}
+	_, err = s.Run(ctx, h, fmt.Sprintf("mkdir -p %s && cp -a %s/. %s/ && rm -rf %s", shq(remote), shq(part), shq(remote), shq(part)))
 	return err
 }
 
+// Fetch copies a file on the host to the path local, or the contents of a
+// directory on the host into the directory local, which is made if it is
+// missing; files already in local stay unless a fetched one replaces them.
+//
+// For the same reason as in Copy, scp writes to a path that does not exist
+// and the result is moved into place from there.
 func (s SSH) Fetch(ctx context.Context, h inventory.Host, remote, local string) error {
 	if err := os.MkdirAll(filepath.Dir(local), 0o755); err != nil {
 		return err
 	}
-	_, err := run(ctx, nil, "scp", append(append([]string{"-r", "-q"}, s.options()...), s.User+"@"+s.addr(h)+":"+remote, local)...)
-	return err
+	part := partName(local)
+	if err := os.RemoveAll(part); err != nil {
+		return err
+	}
+	defer os.RemoveAll(part)
+	if _, err := s.call(ctx, "scp", append(append([]string{"-r", "-q"}, s.options()...), s.User+"@"+s.addr(h)+":"+remote, part)...); err != nil {
+		return err
+	}
+	st, err := os.Stat(part)
+	if err != nil {
+		return fmt.Errorf("scp fetched nothing from %s: %w", remote, err)
+	}
+	if st.IsDir() {
+		return copyTree(part, local)
+	}
+	if dst, err := os.Stat(local); err == nil && dst.IsDir() {
+		return fmt.Errorf("fetch %s: %s is a directory", remote, local)
+	}
+	_ = os.Remove(local)
+	return os.Rename(part, local)
 }
 
 func expandHome(p string) string {

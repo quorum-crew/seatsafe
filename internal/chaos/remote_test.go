@@ -344,7 +344,7 @@ func TestRemoteCampaign(t *testing.T) {
 		return consolePass, nil
 	}
 	out := t.TempDir()
-	cfg := Config{
+	cfg := Config{ShardMap: testShardMap(t),
 		Runs: 3, Seed: 3, Plan: []Step{{AZOutage, ""}, {Partition, TargetCoordinator}, {None, ""}},
 		InjectAfter: [2]time.Duration{50 * time.Millisecond, 50 * time.Millisecond}, FaultFor: [2]time.Duration{150 * time.Millisecond, 150 * time.Millisecond},
 		HealTimeout: time.Second, Workload: "flash", Rate: 300, Duration: time.Second, CrossShardFrac: 0.2, BrowseRate: 5,
@@ -413,7 +413,7 @@ func TestCampaignResumes(t *testing.T) {
 			}
 			return consolePass, nil
 		}
-		cfg := Config{Runs: runs, Seed: 11, Kinds: []Kind{KillLeader, PauseLeader, Partition}, HealTimeout: time.Second, Duration: time.Second,
+		cfg := Config{ShardMap: testShardMap(t), Runs: runs, Seed: 11, Kinds: []Kind{KillLeader, PauseLeader, Partition}, HealTimeout: time.Second, Duration: time.Second,
 			Linearizable: true, Resume: true, Out: out, Logf: func(string, ...any) {}}
 		results, err := Campaign(ctx, &Cluster{Remote: r}, cfg)
 		if err != nil {

@@ -121,6 +121,11 @@ const (
 	// VerdictCrash: the run itself broke (the cluster would not start, the
 	// campaign code panicked). It says nothing about the system under test.
 	VerdictCrash = "CRASH"
+	// VerdictError: the run found nothing wrong with the cluster, but a
+	// measurement it exists for is missing: a fault that removed a leader
+	// with no client-side failover, although orders went to that group.
+	// Never a pass: a campaign of such runs would look fine and say nothing.
+	VerdictError = "ERROR"
 	// VerdictIdempotency: one request_id was answered in two different ways
 	// (two completed attempts with different outcomes or different
 	// unavailable seats), and nothing else failed. A failure.
@@ -185,6 +190,11 @@ type Result struct {
 	LeaderAtUnixNs    int64 `json:",omitempty"`
 	ClientStartUnixNs int64 `json:",omitempty"`
 	ClientFailover    time.Duration
+	// ClientFailoverErr says why ClientFailover is -1 although the fault
+	// removed a leader and the load had orders for that group: the shard
+	// map or the history could not be read, or no such order was first
+	// sent in the window. It makes the run an ERROR.
+	ClientFailoverErr string `json:",omitempty"`
 	ClientSpacing     time.Duration
 	Recovery          time.Duration
 	// For an az-outage. Zone is the zone taken down. GroupFailover is, for
@@ -210,7 +220,7 @@ type Result struct {
 	P99, Max time.Duration
 	FreeMem  int64  // bytes available to the containers when the run started; -1 if not checked
 	HostFree int64  // bytes available on the host then; -1 if not checked or unknown
-	Verdict  string // VerdictPass, VerdictFail, VerdictSkip, VerdictTimeout, VerdictIdempotency or VerdictCrash
+	Verdict  string // VerdictPass, VerdictFail, VerdictSkip, VerdictTimeout, VerdictIdempotency, VerdictError or VerdictCrash
 	// Idempotency describes a request that was answered in two different
 	// ways; empty if there is none.
 	Idempotency string
@@ -649,11 +659,24 @@ func runOnce(ctx context.Context, c *Cluster, in *Injector, rnd *rand.Rand, cfg 
 		cfs, err := clientFailovers(dir, shardMap, groups, faultAt)
 		if err != nil {
 			cfg.Logf("run %d: client-side failover: %v", i, err)
+			r.ClientFailover, r.ClientFailoverErr = -1, err.Error()
 		}
 		for _, g := range groups {
-			cf, ok := cfs[g]
-			if !ok || cf.D < 0 {
+			if err != nil {
+				break
+			}
+			cf := cfs[g]
+			if cf.D < 0 && cf.Touched == 0 {
+				// The load has no order for this group at all (the
+				// coordinator, without cross-shard orders): nothing to measure.
+				if r.Kind != AZOutage {
+					r.ClientFailover = -1
+				}
+				continue
+			}
+			if cf.D < 0 {
 				r.ClientFailover = -1
+				r.ClientFailoverErr = fmt.Sprintf("no order to %s was first sent within %v after the fault, of %d orders to it in the run", GroupName(g), ClientWindow, cf.Touched)
 				break
 			}
 			if r.Kind == AZOutage {
@@ -725,6 +748,8 @@ func (r *Result) decide(loadErr, healErr error, bad []ShardHealth, checkErr erro
 		r.Verdict, r.Reason = VerdictTimeout, "the linearizability check ran out of time: "+r.CheckDetail
 	case r.Fault == "" && r.InjectErr != "":
 		r.Verdict, r.Reason = VerdictSkip, "could not inject: "+r.InjectErr
+	case r.ClientFailoverErr != "":
+		r.Verdict, r.Reason = VerdictError, "client-side failover not measured: "+r.ClientFailoverErr
 	default:
 		r.Verdict = VerdictPass
 	}
@@ -962,6 +987,9 @@ func Summarize(results []Result) string {
 	}
 	if n := count[VerdictIdempotency]; n > 0 {
 		fmt.Fprintf(&b, ", %d IDEMPOTENCY (one request answered in two different ways; a failure)", n)
+	}
+	if n := count[VerdictError]; n > 0 {
+		fmt.Fprintf(&b, ", %d ERROR (nothing wrong was found, but a measurement is missing)", n)
 	}
 	if n := count[VerdictCrash]; n > 0 {
 		fmt.Fprintf(&b, ", %d CRASH (the run itself broke)", n)
