@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reads what scripts/aws-day.sh collected. Standard library only.
 
-  aws_day_summary.py check <dir>       exit 1 if a run under <dir> did not pass its audit or bookings check
+  aws_day_summary.py check <dir>       exit 3 if a run under <dir> did not pass its audit or bookings check
   aws_day_summary.py ramp-max <dir>    the median max sustainable rate of the ramp runs under <dir>
   aws_day_summary.py coord <dir>       attempt_timeout retries and replayed first answers of the runs under <dir>
   aws_day_summary.py summary <dir>     one table across every step under <dir>, as Markdown
@@ -23,11 +23,26 @@ MS = 1e6  # ns per ms
 def runs_files(root):
     """Every runs.jsonl under root, as (step, repeat, path), in step order."""
     out = []
-    for path in glob.glob(os.path.join(root, "**", "runs.jsonl"), recursive=True):
-        rel = os.path.relpath(path, root).replace("\\", "/").split("/")
-        step = rel[0] if len(rel) >= 3 else os.path.basename(os.path.abspath(root))
-        repeat = rel[-2]
-        out.append((step, repeat, path))
+    paths = [os.path.abspath(q) for q in glob.glob(os.path.join(root, "**", "runs.jsonl"), recursive=True)]
+    dirs = {os.path.dirname(q) for q in paths}
+    for path in paths:
+        # A chaos run inside a bench run keeps a runs.jsonl of its own: the
+        # one above it already has that run.
+        parent, nested = os.path.dirname(os.path.dirname(path)), False
+        while len(parent) >= len(os.path.abspath(root)):
+            if parent in dirs:
+                nested = True
+                break
+            up = os.path.dirname(parent)
+            if up == parent:
+                break
+            parent = up
+        if nested:
+            continue
+        # .../<step>/<repeat>/runs.jsonl, wherever root is above it
+        repeat_dir = os.path.dirname(os.path.abspath(path))
+        step = os.path.basename(os.path.dirname(repeat_dir))
+        out.append((step, os.path.basename(repeat_dir), path))
     return sorted(out)
 
 
@@ -69,12 +84,12 @@ def cmd_check(root):
                 bad.append("%s/%s: %s (audit %s, bookings %s)" % (step, repeat, what, audit, bookings))
     if seen == 0:
         print("no run recorded under %s" % root)
-        return 1
+        return 4
     for b in bad:
         print("FAILED: " + b)
     if not bad:
         print("%d run(s) under %s: audit and bookings verdict PASS" % (seen, root))
-    return 1 if bad else 0
+    return 3 if bad else 0
 
 
 def cmd_ramp_max(root):
