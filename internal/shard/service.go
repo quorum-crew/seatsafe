@@ -31,6 +31,7 @@ type Service struct {
 	sm    StateMachine
 	addrs map[uint64]string // Raft ID -> gRPC address, for leader redirects
 	now   func() time.Time
+	reads FollowerReads
 }
 
 // NewService creates the services for one storage node.
@@ -68,10 +69,15 @@ func (x shardServer) Book(ctx context.Context, req *seatsafev1.ShardBookRequest)
 	return res.Book, nil
 }
 
-// ListAvailable answers from this replica's state; any replica may serve it.
-func (x shardServer) ListAvailable(_ context.Context, req *seatsafev1.ListAvailableSeatsRequest) (*seatsafev1.ListAvailableSeatsResponse, error) {
+// ListAvailable answers from this replica's state. The leader always
+// answers; a follower answers only under the FollowerReads rules, and
+// otherwise points the caller to the leader, as for a write.
+func (x shardServer) ListAvailable(ctx context.Context, req *seatsafev1.ListAvailableSeatsRequest) (*seatsafev1.ListAvailableSeatsResponse, error) {
 	if req.GetEventId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "event_id is required")
+	}
+	if err := x.s.allowRead(ctx); err != nil {
+		return nil, err
 	}
 	return x.s.sm.ListAvailable(req.GetEventId(), req.GetSectionId()), nil
 }
@@ -170,6 +176,13 @@ func (s *Service) requireLeader(ctx context.Context) error {
 	if st.IsLeader() {
 		return nil
 	}
+	return s.notLeader(ctx, st)
+}
+
+// notLeader is the answer of a node that is not the leader, given its
+// status: FAILED_PRECONDITION with the leader's address in the trailer, or
+// UNAVAILABLE when it knows no leader.
+func (s *Service) notLeader(ctx context.Context, st raftnode.Status) error {
 	if st.Leader == 0 {
 		return status.Error(codes.Unavailable, "no leader yet; retry with the same id")
 	}
