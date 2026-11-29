@@ -32,7 +32,12 @@ type ShardServiceClient interface {
 	// Single-shard booking: every seat must belong to this shard.
 	// One Raft entry, so multi-seat orders on one shard are atomic without 2PC.
 	Book(ctx context.Context, in *ShardBookRequest, opts ...grpc.CallOption) (*BookSeatsResponse, error)
-	// Read path. Any replica may answer; results may be slightly stale.
+	// Read path; results may be slightly stale. The leader answers. A follower
+	// answers only with FOLLOWER_READS on and while it knows a leader, heard
+	// from it within the staleness bound and is within the lag bound of the
+	// commit index. Otherwise it returns FAILED_PRECONDITION with the leader's
+	// address in the seatsafe-leader trailer, or UNAVAILABLE when it knows no
+	// leader, as it does for a write.
 	ListAvailable(ctx context.Context, in *ListAvailableSeatsRequest, opts ...grpc.CallOption) (*ListAvailableSeatsResponse, error)
 }
 
@@ -73,7 +78,12 @@ type ShardServiceServer interface {
 	// Single-shard booking: every seat must belong to this shard.
 	// One Raft entry, so multi-seat orders on one shard are atomic without 2PC.
 	Book(context.Context, *ShardBookRequest) (*BookSeatsResponse, error)
-	// Read path. Any replica may answer; results may be slightly stale.
+	// Read path; results may be slightly stale. The leader answers. A follower
+	// answers only with FOLLOWER_READS on and while it knows a leader, heard
+	// from it within the staleness bound and is within the lag bound of the
+	// commit index. Otherwise it returns FAILED_PRECONDITION with the leader's
+	// address in the seatsafe-leader trailer, or UNAVAILABLE when it knows no
+	// leader, as it does for a write.
 	ListAvailable(context.Context, *ListAvailableSeatsRequest) (*ListAvailableSeatsResponse, error)
 	mustEmbedUnimplementedShardServiceServer()
 }
