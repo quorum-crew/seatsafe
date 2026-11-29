@@ -4,16 +4,18 @@
 
 ## Who does what
 
-**Provisioning (Kripal):**
+**Provisioning (Kripal): the Terraform in `deploy/aws/terraform`, described in `deploy/aws/README.md`.** `terraform apply` gives:
 
 - The instances, in three availability zones.
 - A local NVMe disk mounted at `/data` on every storage and coordinator host.
 - Docker on every host, usable by `ssh_user` without sudo.
-- The SeatSafe image pulled on every host (the `image` of the inventory), built from a commit that has `cmd/clusterctl`.
-- `ssh_user` (ec2-user) with passwordless sudo. clusterctl uses sudo for `iptables`, and to make `/opt/seatsafe` if it is missing (`push` then gives it to `ssh_user`).
-- Security group: ports 7000 (gRPC) and 8080 (health, metrics) open between all hosts, and ssh open to wherever clusterctl runs. Ports 9090 and 3000 of the monitor need not be open: reach them through ssh (below).
-- chrony running on the load generator hosts (it is on Amazon Linux by default).
-- `deploy/aws/inventory.yaml`, in the format of `deploy/aws/inventory.example.yaml`.
+- `ssh_user` (ec2-user) with passwordless sudo, and `/opt/seatsafe` owned by it. clusterctl uses sudo for `iptables`, and to make `/opt/seatsafe` if it is ever missing (`push` then gives it to `ssh_user`).
+- Security groups: everything open between the hosts, ssh from `admin_cidrs`, and ports 3000 and 9090 of the monitor from `admin_cidrs`.
+- chronyd on every host, synced to the Amazon Time Sync Service.
+- The campaign's own ssh key at `/opt/seatsafe/ssh_key` on loadgen-1, which every host accepts.
+- `deploy/aws/inventory.yaml`, rewritten on every apply, in the format of `deploy/aws/inventory.example.yaml`.
+
+Then `deploy/aws/push-image.sh` builds the SeatSafe image and loads it on every host (the `image` of the inventory). Build it from a commit that has `cmd/clusterctl`: a detached campaign takes the binary out of the image.
 
 **clusterctl (this tool):** everything else. It never creates, stops or resizes an instance.
 
@@ -23,15 +25,17 @@
 |---|---|---|---|
 | 9 | storage: 3 shards of 3 nodes | c6id.large | Raft log on local NVMe at `/data` |
 | 3 | coordinator (Raft group 0) | c6id.large | same |
-| 2 | router | c6i.large | stateless |
-| 2 | loadgen | c6i.xlarge | the first one also runs unattended campaigns |
+| 3 | router | c6i.large | stateless, one per zone |
+| 3 | loadgen | c6i.xlarge | one per zone; the first one also runs unattended campaigns |
 | 1 | monitor | t3.medium | Prometheus and Grafana |
 
-**Zones:** us-west-2a, us-west-2b and us-west-2c, with one node of every shard and one coordinator in each. Losing a zone then costs every Raft group one node of three, and every group keeps its quorum. The inventory loader warns if a group has two nodes in one zone.
+This is the fleet the Terraform makes. `deploy/aws/inventory.example.yaml` is a smaller example of the format (2 routers, 2 load generators); clusterctl takes any number of either.
 
-**Cost:** about $1.80 an hour for the whole fleet, about $43 a day, at approximate us-west-2 on-demand list prices (c6id.large about $0.10, c6i.large $0.085, c6i.xlarge $0.17, t3.medium $0.042 an hour; not checked against today's price list). Root volumes and traffic between zones come on top. Check the current prices before budgeting.
+**Zones:** three zones of us-east-1, with one node of every shard, one coordinator, one router and one load generator in each. Losing a zone then costs every Raft group one node of three, and every group keeps its quorum; the load generators of the other zones move on to the routers that are left. The inventory loader warns if a group has two nodes in one zone.
 
-**Stop the instances when idle.** A stopped instance costs only its root volume. But see the next section before starting them again.
+**Cost:** about $2 an hour with everything running (us-east-1 on-demand; see `deploy/aws/README.md`). Root volumes and traffic between zones come on top. Check the current prices before budgeting.
+
+**Destroy or stop the instances when idle.** `terraform destroy` costs nothing afterwards; a stopped instance costs only its root volume. But see the next section before starting stopped instances again.
 
 ## After any stop and start: `clusterctl reset`
 
@@ -77,7 +81,8 @@ bin/clusterctl status
 ```sh
 bin/clusterctl monitor up     # Prometheus and Grafana as containers on the monitor host; waits until both answer
 ssh -L 3000:localhost:3000 -L 9090:localhost:9090 ec2-user@<monitor public address>
-# Grafana at http://localhost:3000 (anonymous, read-only), folder SeatSafe
+# Grafana at http://localhost:3000 (anonymous, read-only), folder SeatSafe;
+# or directly at the monitor's public address from admin_cidrs (terraform output grafana)
 bin/clusterctl monitor down   # removes both containers, and Prometheus' data with them
 ```
 
@@ -125,7 +130,7 @@ Presets that change settings or the layout generate, push and reset by themselve
 bin/clusterctl campaign -runs 18 -seed 7
 
 # Unattended, on loadgen-1:
-bin/clusterctl campaign -detach -copy-key -name nov21 -runs 90 -seed 7
+bin/clusterctl campaign -detach -name nov21 -runs 90 -seed 7
 bin/clusterctl campaign-status -name nov21
 bin/clusterctl fetch -name nov21          # copies the results to results/nov21
 ```
@@ -146,6 +151,8 @@ bin/clusterctl fetch -name nov21          # copies the results to results/nov21
 - *Client side, reported first:* from the load generators' history, among the orders to the faulted group whose first attempt began within 2 s after the fault time, the longest wait from first attempt to answer, retries included. Its resolution, the spacing of the group's orders just before, is in `fault.txt`.
 - *Raft side, reported second:* from when the group's other nodes last heard from the old leader (`seatsafe_raft_previous_leader_heard_seconds`) to when the last of them learned of the new one (`seatsafe_raft_leader_since_seconds`). The nodes stamp both themselves; the leader sends a heartbeat every 25 ms tick, so the start is within a tick of the leader going, whatever the fault. Read once, near the end of the fault.
 
+The two differ by more than a hop when the old leader is paused or partitioned instead of killed. A killed leader resets its connections and the router retries at once, so the client side is the election plus a retry (about 0.4 s locally). A paused or partitioned leader keeps its connections open, so the router's attempt runs into its deadline first: the client side is then about `ROUTER_SHARD_ATTEMPT_MS` (500) or `ROUTER_COORD_ATTEMPT_MS` (1000) plus a retry, whatever the election took (locally about 0.63 s on a shard and 1.16 s on the coordinator, with Raft-side failovers of 0.3 to 0.45 s). The `router-timeout` preset measures the shard side of this trade-off.
+
 **Partitions cannot lock anyone out.**
 
 - The rules go in a chain of their own (`SEATSAFE_CHAOS`) and name only the private addresses of the other storage, coordinator and router hosts. No rule matches a load generator, the monitor or the machine clusterctl runs from, and no policy or other chain is changed.
@@ -154,7 +161,7 @@ bin/clusterctl fetch -name nov21          # copies the results to results/nov21
 
 **Resuming.** A campaign is resumable: start it again with the same `-name` (or `-out`) and the finished runs are kept.
 
-**`-detach`** puts the image's own `clusterctl`, the inventory and the layout under `/opt/seatsafe` on loadgen-1 and starts the campaign there under `nohup`, using private addresses. The campaign needs an ssh key that every host accepts. `-copy-key` copies the inventory's key to `/opt/seatsafe/ssh_key` on loadgen-1; without it, a key must already be there.
+**`-detach`** puts the image's own `clusterctl`, the inventory and the layout under `/opt/seatsafe` on loadgen-1 and starts the campaign there under `nohup`, using private addresses. The campaign needs an ssh key that every host accepts. The Terraform puts one at `/opt/seatsafe/ssh_key` on loadgen-1. On hosts made another way, `-copy-key` copies the inventory's key there.
 
 ### Collecting results
 
