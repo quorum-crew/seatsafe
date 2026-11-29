@@ -172,6 +172,34 @@ generator hosts with one merged result and one audit, and runs chaos campaigns (
 zone outage) with the audit and the bookings verdict per run. [docs/aws.md](docs/aws.md) has the contract
 with whoever provisions the machines, the runbook, the costs, and how to try all of it on one machine.
 
+## Follower reads for browsing
+
+`ListAvailableSeats` may be a little stale: the booking that follows it is always checked by the
+shard's leader. So a browse does not have to load the leader. Two switches, both `false` unless
+set, and both set to `true` in `docker-compose.yml` and in what `clusterctl gen` writes:
+
+- `ROUTER_FOLLOWER_READS` (router): each shard's part of a browse goes to the shard's three nodes
+  in turn, with the shard attempt timeout, instead of to its leader. If that node fails or
+  refuses, the router asks the leader, once. Bookings and cross-shard orders never take this path.
+- `FOLLOWER_READS` (storage): a follower answers a browse from its own state while all of these
+  hold, and otherwise refuses with the leader's address, as it does for a booking:
+  - it knows a leader;
+  - it heard from that leader within `FOLLOWER_READ_MAX_STALENESS_MS` (default: the election
+    timeout, `RAFT_ELECTION_TICKS` x `RAFT_TICK_MS`, 250 ms);
+  - it has at most `FOLLOWER_READ_MAX_LAG` (default 1000) committed entries still to apply;
+  - the shard is seeded.
+
+The bounds keep a follower that is cut off from its group, or far behind it, from answering out
+of a state that only gets older. With `FOLLOWER_READS` off only the leader answers a browse.
+
+Metrics: `seatsafe_router_browse_total{source="follower|leader|fallback"}` on the router, one per
+shard call, and `seatsafe_follower_reads_total{result="served|refused_no_leader|refused_stale|refused_lag|refused_unseeded"}`
+on every storage node. For an A/B on one build, turn both off with one variable:
+
+```bash
+FOLLOWER_READS=false docker compose up -d
+```
+
 ## Layout
 
 - `cmd/router`, `cmd/storage`, `cmd/coordinator`: entry points for each node type

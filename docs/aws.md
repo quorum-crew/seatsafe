@@ -70,7 +70,15 @@ bin/clusterctl reset
 bin/clusterctl status
 ```
 
-**Settings.** `gen -set KEY=VALUE` changes a setting in the env files (`-set role:KEY=VALUE` for one role). A key that no role has is an error. The settings: `RAFT_TICK_MS`, `RAFT_ELECTION_TICKS`, `RAFT_HEARTBEAT_TICKS`, `RAFT_SNAPSHOT_ENTRIES`, `RAFT_CATCHUP_ENTRIES`, `GC_RETENTION_MS`, `HOLD_TTL_MS`, `ROUTER_SHARD_ATTEMPT_MS`, `ROUTER_COORD_ATTEMPT_MS`, `RAFT_LEADER_SEND_FIRST`, `RAFT_EARLY_APPLY`, `PPROF`.
+**Settings.** `gen -set KEY=VALUE` changes a setting in the env files (`-set role:KEY=VALUE` for one role). A key that no role has is an error. The settings: `RAFT_TICK_MS`, `RAFT_ELECTION_TICKS`, `RAFT_HEARTBEAT_TICKS`, `RAFT_SNAPSHOT_ENTRIES`, `RAFT_CATCHUP_ENTRIES`, `GC_RETENTION_MS`, `HOLD_TTL_MS`, `ROUTER_SHARD_ATTEMPT_MS`, `ROUTER_COORD_ATTEMPT_MS`, `RAFT_LEADER_SEND_FIRST`, `RAFT_EARLY_APPLY`, `FOLLOWER_READS`, `FOLLOWER_READ_MAX_LAG`, `ROUTER_FOLLOWER_READS`, `PPROF`.
+
+**Follower reads** are on in what `gen` writes: `ROUTER_FOLLOWER_READS=true` on the routers and `FOLLOWER_READS=true` on the storage nodes. The router sends each shard's part of a browse to the shard's three nodes in turn; a follower answers from its own state while it knows a leader, heard from it within the election timeout (`RAFT_ELECTION_TICKS` x `RAFT_TICK_MS`, 250 ms), and has at most `FOLLOWER_READ_MAX_LAG` (1000) committed entries still to apply. Otherwise it refuses and the router asks the leader, once. Bookings always go to the leader. For an A/B, turn both off:
+
+```sh
+bin/clusterctl gen -set FOLLOWER_READS=false -set ROUTER_FOLLOWER_READS=false && bin/clusterctl push && bin/clusterctl reset
+```
+
+or run `bench -preset follower-reads`, which does both sides. `seatsafe_router_browse_total{source}` on the routers says how many shard calls a follower, the leader, or the leader after a fallback answered; `seatsafe_follower_reads_total{result}` on the storage nodes says why a follower refused.
 
 **Smaller clusters.** `gen -shards N` uses the first N shards and `gen -replicas N` the first N nodes of every group (`-replicas 1` is single-node). Every later command works on the layout `gen` last wrote. `down -all` also stops the hosts a smaller layout does not use.
 
@@ -115,6 +123,7 @@ Every preset repeats each variant (3 times by default) and writes `summary.md` w
 | `shards` (or `shards-1`, `shards-2`, `shards-3`) | 1, 2 and 3 shards |
 | `single-node` | 1 against 3 replicas |
 | `pipeline-ab` | `RAFT_LEADER_SEND_FIRST` and `RAFT_EARLY_APPLY` off against on, same build, alternating |
+| `follower-reads` | browses answered by the leader only against follower reads on, same build, alternating, with as many browses as bookings |
 | `tick` | 25 ms against 50 ms Raft ticks, with a leader kill |
 | `router-timeout` | shard attempt timeout of 500, 300, 250 and 200 ms, with a paused leader and without a fault |
 | `az-outage` | one zone killed under load |
