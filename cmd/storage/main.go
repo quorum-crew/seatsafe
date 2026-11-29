@@ -23,8 +23,9 @@
 //	FOLLOWER_READ_MAX_STALENESS_MS  how long ago a follower may last have heard
 //	                       from its leader and still answer (default: the
 //	                       election timeout, RAFT_ELECTION_TICKS x RAFT_TICK_MS)
-//	FOLLOWER_READ_MAX_LAG  committed entries a follower may still have to apply
-//	                       and yet answer (default 1000)
+//	FOLLOWER_READ_MAX_LAG  apply backlog a follower may have and yet answer:
+//	                       entries it knows are committed and has not applied
+//	                       (default 1000). Not its distance from the leader.
 //	COORDINATOR_PEERS  gRPC addresses of the 2PC coordinator group, e.g.
 //	           coord-1:7000,coord-2:7000,coord-3:7000. The shard leader asks it
 //	           for the decision on a hold that expired without one. Unset:
@@ -132,7 +133,7 @@ func run() error {
 	transport.NewStatusServer(info.NodeID, uint32(shardID), node, addrs).Register(gs)
 	reg := metrics.NewRegistry()
 	followerReads := reg.NewCounterVec("seatsafe_follower_reads_total",
-		"Browses that reached this node as a follower with FOLLOWER_READS on, by result: served, or refused (no leader known, not heard from the leader within the bound, too far behind, not seeded).", "result")
+		"Browses that reached this node as a follower with FOLLOWER_READS on, by result: served, or refused (no leader known, not heard from the leader within the bound, too large an apply backlog, not seeded).", "result")
 	for _, r := range shard.FollowerReadResults {
 		followerReads.Init(r)
 	}
@@ -326,7 +327,7 @@ func describeReads(r shard.FollowerReads, electionTimeout time.Duration) string 
 	if lag == 0 {
 		lag = shard.DefaultFollowerReadMaxLag
 	}
-	return fmt.Sprintf("follower reads on (leader heard within %v, at most %d entries behind)", staleness, lag)
+	return fmt.Sprintf("follower reads on (leader heard within %v, apply backlog at most %d entries)", staleness, lag)
 }
 
 func boolEnv(key string, def bool) (bool, error) {

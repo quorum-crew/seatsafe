@@ -131,7 +131,7 @@ func TestFollowerReadsFromEnv(t *testing.T) {
 	if err != nil || !r.Enabled || r.MaxStaleness != 0 || r.MaxLag != 0 {
 		t.Fatalf("on, default bounds: %+v, %v", r, err)
 	}
-	if got := describeReads(r, 250*time.Millisecond); got != "follower reads on (leader heard within 250ms, at most 1000 entries behind)" {
+	if got := describeReads(r, 250*time.Millisecond); got != "follower reads on (leader heard within 250ms, apply backlog at most 1000 entries)" {
 		t.Fatal(got)
 	}
 	t.Setenv("FOLLOWER_READ_MAX_STALENESS_MS", "120")

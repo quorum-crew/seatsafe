@@ -39,8 +39,8 @@ var tunables = map[string][][2]string{
 		{"RAFT_SNAPSHOT_ENTRIES", "100000"}, {"RAFT_CATCHUP_ENTRIES", "5000"}, {"GC_RETENTION_MS", "120000"},
 		{"RAFT_LEADER_SEND_FIRST", "true"}, {"RAFT_EARLY_APPLY", "true"},
 		// Follower reads for browsing, on: a follower answers a browse while
-		// it heard from its leader within the election timeout and is at
-		// most this many entries behind. The router's side is
+		// it heard from its leader within the election timeout and has at
+		// most this many committed entries left to apply. The router's side is
 		// ROUTER_FOLLOWER_READS. Both off for an A/B:
 		// gen -set FOLLOWER_READS=false -set ROUTER_FOLLOWER_READS=false
 		{"FOLLOWER_READS", "true"}, {"FOLLOWER_READ_MAX_LAG", "1000"}, {"PPROF", "0"},
