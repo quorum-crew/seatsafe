@@ -369,3 +369,63 @@ func TestLeaderSinceTimesTheFailover(t *testing.T) {
 	}
 	c.net.Heal()
 }
+
+// LeaderHeard is when a follower last got a message from its current
+// leader. With a heartbeat every tick it stays fresh on a connected
+// follower, stops moving on one that is cut off, and is zero on the leader.
+func TestLeaderHeardStopsWhenCutOff(t *testing.T) {
+	c := newCluster(t, 3)
+	lead := c.waitLeader()
+	if h := c.nodes[lead].Status().LeaderHeard; !h.IsZero() {
+		t.Fatalf("the leader reports hearing from its leader at %v", h)
+	}
+	if got := c.nodes[lead].ElectionTimeout(); got != 100*time.Millisecond {
+		t.Fatalf("ElectionTimeout = %v, want 10 ticks of 10ms", got)
+	}
+	follower := lead%3 + 1
+	n := c.nodes[follower]
+	fresh := func() time.Time {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			st := n.Status()
+			if st.Leader == lead && time.Since(st.LeaderHeard) < 80*time.Millisecond {
+				return st.LeaderHeard
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("follower %d of leader %d last heard from it at %v", follower, lead, st.LeaderHeard)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	first := fresh()
+	time.Sleep(30 * time.Millisecond) // three heartbeats
+	if second := fresh(); !second.After(first) {
+		t.Fatalf("LeaderHeard did not move on a connected follower: %v then %v", first, second)
+	}
+
+	c.net.Isolate(follower)
+	cut := time.Now()
+	time.Sleep(50 * time.Millisecond)
+	st := n.Status()
+	if st.Leader == lead {
+		// A message already on its way may still land just after the cut.
+		if st.LeaderHeard.After(cut.Add(20 * time.Millisecond)) {
+			t.Fatalf("cut-off follower heard from its leader at %v, %v after the cut", st.LeaderHeard, st.LeaderHeard.Sub(cut))
+		}
+		if st.LeaderHeard.IsZero() {
+			t.Fatal("cut-off follower that still names its leader reports no LeaderHeard")
+		}
+	}
+	// Once it has given up on the leader there is nothing to report.
+	deadline := time.Now().Add(5 * time.Second)
+	for n.Status().Leader != raft.None {
+		if time.Now().After(deadline) {
+			t.Fatal("cut-off follower never gave up on its leader")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if h := n.Status().LeaderHeard; !h.IsZero() {
+		t.Fatalf("follower with no leader reports LeaderHeard %v", h)
+	}
+}

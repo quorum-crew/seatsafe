@@ -148,6 +148,13 @@ type Status struct {
 	// Ready that first named it. Zero when no leader is known. Chaos runs
 	// read it to time a failover without polling.
 	LeaderSince time.Time
+	// LeaderHeard is when this node last received a message from its
+	// current leader. Zero when no leader is known, on the leader itself,
+	// and until the first message after the node learned of the leader. A
+	// leader sends a heartbeat every HeartbeatTicks, so a follower that has
+	// not heard for an election timeout may be cut off, and its state may
+	// be behind by more than it can tell. Follower reads check it.
+	LeaderHeard time.Time
 	// PrevLeaderHeard is when this node last received a message from its
 	// previous leader, before it lost or replaced it. With a heartbeat
 	// every tick, it is when that leader went away, to within a tick: a
@@ -858,6 +865,13 @@ func (n *Node) ReportSnapshot(id uint64, ok bool) {
 	n.raft.ReportSnapshot(id, status)
 }
 
+// ElectionTimeout is the shortest time a follower waits without hearing
+// from its leader before it starts an election: ElectionTicks ticks. (Raft
+// randomizes each node's timeout between one and two times this.)
+func (n *Node) ElectionTimeout() time.Duration {
+	return time.Duration(n.cfg.ElectionTicks) * n.cfg.TickInterval
+}
+
 // Status returns the node's current view of the group.
 func (n *Node) Status() Status {
 	st := n.raft.Status()
@@ -873,6 +887,9 @@ func (n *Node) Status() Status {
 	// only for the leader it belongs to.
 	if ns := n.leaderSince.Load(); out.Leader != raft.None && n.sinceLead.Load() == out.Leader {
 		out.LeaderSince = time.Unix(0, ns)
+		if h := n.heard.Load(); h != 0 && out.Leader != n.cfg.ID {
+			out.LeaderHeard = time.Unix(0, h)
+		}
 	}
 	if ns := n.prevHeard.Load(); ns != 0 {
 		out.PrevLeaderHeard = time.Unix(0, ns)
