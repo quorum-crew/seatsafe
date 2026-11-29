@@ -195,12 +195,15 @@ write_summary() {
 }
 
 check_runs() { # <dir> <what>: stop the day unless every run under dir passed
-  local out
+  local out rc=0
   if [ -z "$PY" ]; then return 0; fi
-  if ! out=$(py check "$1"); then
+  out=$(py check "$1") || rc=$?
+  if [ "$rc" = 3 ]; then
     local lines=() line
     while IFS= read -r line; do lines+=("$line"); done <<<"$out"
     stop_day "$2: an audit or a bookings verdict did not pass" "${lines[@]}"
+  elif [ "$rc" != 0 ]; then
+    stop_day "$2: its results could not be read (aws_day_summary.py check $1, exit $rc)" "$out"
   fi
   echo "$out"
 }
