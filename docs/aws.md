@@ -178,6 +178,90 @@ The two differ by more than a hop when the old leader is paused or partitioned i
 - `fetch -name <name>` copies a detached campaign's directory from loadgen-1.
 - Load generator hosts keep nothing after a run: each run's files are fetched and removed.
 
+## Measurement day
+
+`scripts/aws-day.sh` runs every experiment we want from the cluster, most important first, with nothing but the clusterctl commands and presets above. It can be stopped anywhere (Ctrl-C) and started again: a step whose results exist is skipped. The chaos campaign runs overnight, before the benchmarks.
+
+**Sunday night: smoke, then the campaign.**
+
+```sh
+deploy/aws/push-image.sh      # after terraform apply, from a commit with cmd/clusterctl
+scripts/aws-day.sh            # step a, then starts step b and returns; add -campaign-runs 300 if it is late
+```
+
+- Step a ends with a 3-run **detached** campaign, about 5 minutes: the script waits for `campaign-status` to say `FINISHED`, fetches it, and checks that every run passed, that every fault run has a real client-side failover (not -1), and that the fetched directory is not nested. This is the first time detach, status and fetch run for real.
+- Only if all of that passes does step b start the full campaign, detached on loadgen-1. The script prints when it should be done (about 100 s a run: 500 runs are about 14 hours, 300 about 8.5) and returns.
+- The cluster stays up, and nothing else may run on it. The script, started again while the campaign runs, says so and stops.
+
+**Monday: fetch the campaign, then steps c to g.**
+
+```sh
+scripts/aws-day.sh                            # the same arguments as on Sunday
+cd deploy/aws/terraform && terraform destroy  # when it has printed its last summary
+```
+
+- It starts with `campaign-status`. `RUNNING`: it says how many runs are left and when they should be done, and stops; nothing was touched. `FINISHED`: it fetches the campaign into `results/aws/campaign/1`, makes the same checks as for the 3-run one, and goes on with step c. `DIED` (the process is gone with runs missing): it fetches what there is and stops, with the command that carries the campaign on from where it stopped.
+- Steps c to g then run in order, about 4 h 40 min.
+
+Other ways to run it: `-skip-disk-check` (a local rehearsal only, see below), `-only <step>`, `-from <step>` (that step and the later ones again; the old results are kept aside as `<step>.old-<time>`; a campaign is never started over, only resumed), `-optional` (also the tick step), `-campaign-runs N` (default 500), `-rate N` (instead of 80% of the ramp's result), `-seats N` (default 1,000,000), `-quick` (a rehearsal: 10 s runs, one repeat, a campaign of 3 runs).
+
+**Every start begins with a look at the hosts**, over ssh, before anything is changed (also on Monday: it is what catches an instance that was stopped and started overnight):
+
+- On every storage and coordinator host, `mountpoint -q /data` must succeed, `findmnt -no SOURCE /data` must name an NVMe device, and `df` must show about the instance store's size (118 GB for a c6id.large, within 20%; `DATA_SIZE_GB` for another type). An instance that was stopped and started has no filesystem there, and Raft would write to the root disk.
+- On every load generator, `chronyd` must be active: the history check is widened by the clock error it reports. Each one's offset and root dispersion are printed.
+- If a host fails, the script names it and stops. Nothing on the cluster has been touched at that point. Replace the instance (`terraform apply -replace='aws_instance.host["<name>"]'`) and `clusterctl reset`.
+- `-skip-disk-check` skips these checks. It is for a rehearsal on one machine, where there is neither NVMe nor chronyd, and for nothing else.
+
+**The campaign and the other steps cannot share the cluster.** A campaign kills nodes and wipes every `/data` every 5 runs; a benchmark resets the cluster before every run. Run together, both are worthless. Every step but the campaign's own asks `campaign-status` first and refuses to start while it says `RUNNING` (or cannot be asked).
+
+**What stops the day.** A run whose audit or bookings verdict is not PASS stops the script at once, with the run named; so does a fault run with no client failover (clusterctl records it as `ERROR`). Settings a step changed are put back first (the env files; the cluster is left as the failed run left it, so look, then `clusterctl reset`).
+
+**Results** are on the machine the script runs from as soon as a step ends: `results/aws/<step>/<repeat>/` holds clusterctl's own `runs.jsonl`, `summary.md` and a directory per run, and `results/aws/summary.md` is one table across all steps (achieved and confirmed orders per second, p50, p99, p99.9, UNKNOWN orders, audit, bookings, client and Raft failover, availability in a zone outage), rewritten after every step, with the time and the cost so far at $2.30 an hour.
+
+### The steps
+
+Times are estimates for the Terraform fleet, from the per-run overheads of a rehearsal on one machine (about 35 s around a load run and 75 s per chaos run there) scaled for ssh to 19 hosts, a 15 s lead and a 1,000,000-seat dataset: about 3.5 minutes per 60 s load run and 100 s per chaos run. The first hour on AWS will tell how good they are; the script prints the real time after every step.
+
+| | Step | What runs | Runs | Estimate |
+|---|---|---|---|---|
+| a | `smoke` | `gen`, `push`, `reset`; `status`; `fresh-at-rate` at 300/s for 30 s; one `kill-leader` chaos run; `monitor up`; then `campaign -detach` with 3 runs, `campaign-status` until `FINISHED`, `fetch`, and the checks | 5 | 15 min |
+| b | `campaign` | `campaign -detach`, 500 runs of the fault mix at 300/s (`-campaign-runs`), on loadgen-1; fetched and checked on the next start | 500 | 14 h, unattended |
+| c | `bench` | `ramp`; then at 80% of its result: `fresh-at-rate`, `flash`, `cross-shard`; and `users-10k`. 3 repeats each | 18 | 1 h 15 min |
+| d | `faults` | the fault mix, 9 runs, 3 times: kill, pause, partition on a shard and on the coordinator, a zone outage, two controls | 27 | 45 min |
+| e | `coord-timeout` | `gen -set ROUTER_COORD_ATTEMPT_MS=700`; `cross-shard` once with no fault; the fault mix once (it has the pause and the partition of the coordinator); settings restored | 11 | 30 min |
+| f | `ab` | `pipeline-ab` and `follower-reads`, 3 repeats each; settings restored | 12 | 1 h |
+| g | `scaling` | `shards` (1, 2, 3) and `single-node` (1 against 3 replicas), 3 repeats each; layout restored | 15 | 1 h 10 min |
+| h | `tick` | `tick` (25 against 50 ms), 3 repeats; only with `-optional` | 6 | 25 min |
+
+Sunday night: 15 minutes at the keyboard, then about 14 hours of campaign. Monday: steps c to g, about 4 h 40 min. Together about 19 hours of cluster time, about $45 at $2.30 an hour; a 300-run campaign saves about 5.5 hours and $13. Destroying the cluster as soon as Monday's last step is done is what keeps it there.
+
+Notes on single steps:
+
+- **ramp** runs on one load generator (a ramp cannot be merged) and stops at the first step whose p99 is over 100 ms. The fixed-rate steps take the median of its three results, times 0.8.
+- **coord-timeout** writes `results/aws/coord-700-load/attempt-timeout.md`: the routers' `attempt_timeout` retries against the coordinator, and how many orders were answered as replayed on their first attempt (the router had retried an order that was only slow). Both should be 0 or close to it for 700 ms to be safe.
+- **follower-reads** runs at no more than 500 orders/s (`READS_RATE_CAP`). The preset adds as many browses per second from every load generator, each one a whole section, and the history of all of them has to be checked within two minutes.
+- **A/B presets** alternate the order of their two sides between repeats only inside one clusterctl call. The script makes one call per repeat, so that each repeat can be resumed, and every repeat runs off, then on.
+- **A chaos run** is never shorter than 35 s of load, also with `-quick`.
+
+### What to screenshot in Grafana
+
+`monitor up` runs in the smoke step. Grafana is at the monitor's address (`terraform output grafana`), dashboard **SeatSafe / SeatSafe overview**; set the time range to the step.
+
+| Step | Screenshot |
+|---|---|
+| a `smoke` | Nodes up (all of them) and Leader and term per shard, as proof the cluster is whole; Prometheus' targets page with every target up; the three leader changes of the 3-run campaign in Leader and term per shard |
+| b `campaign` | Leader and term per shard and Nodes up over the whole campaign: the staircase of terms and the dips are the faults. Bookings by outcome over the same range |
+| c `bench` | Latency p50/p99/p99.9 and Bookings by outcome over the ramp (the knee is the result); the same two panels for one `fresh-at-rate` run at 80% |
+| d `faults` | One run of each fault, zoomed to about a minute: Leader and term per shard, Router retries and failover time, Bookings by outcome (the gap is the failover). For the zone outage also Nodes up |
+| e `coord-timeout` | Router retries during the no-fault load (flat is the result); Router retries and failover time for the coordinator's pause and partition, next to the same runs of step d |
+| f `ab` | Latency for `pipeline-off` next to `pipeline-on`; for `follower-reads`, Latency and Follower lag for `reads-leader` next to `reads-follower` (per-host CPU is not on the dashboard: it is in each run's `hosts.md`) |
+| g `scaling` | Bookings by outcome and Latency for 1, 2 and 3 shards in one range |
+| h `tick` | Leader and term per shard and Router retries and failover time for a kill at 25 ms next to one at 50 ms |
+
+### Rehearsal
+
+`scripts/aws-day.sh -quick -optional -skip-disk-check -inventory deploy/aws/inventory.local.yaml -dir results/local/gen -out results/aws-quick` runs every step on one machine in under an hour. Detaching is the one thing it cannot rehearse: a local inventory has no ssh, so both campaigns run attended there, with the same checks afterwards. The copy, fetch and status code was run against a real sshd (`TestSSHAgainstARealHost`), and `clusterctl -dry-run campaign -detach` prints what the real one does; the 3-run campaign of the smoke step is the first whole detached campaign.
+
 ## Trying it locally
 
 `deploy/aws/inventory.local.yaml` describes the same cluster on one machine: every host is a container on a Docker network, and commands run directly instead of over ssh.
