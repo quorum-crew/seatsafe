@@ -16,6 +16,12 @@ deploy/seed/*.json
 # Load generator output
 /results/
 
-# clusterctl: the real inventory and what gen writes from it
+# AWS deployment (deploy/aws): local Terraform state and secrets, generated inventory
+deploy/aws/terraform/.terraform/
+deploy/aws/terraform/*.tfstate
+deploy/aws/terraform/*.tfstate.*
+deploy/aws/terraform/terraform.tfvars
 deploy/aws/inventory.yaml
+
+# clusterctl: what gen writes from the inventory
 deploy/aws/gen/

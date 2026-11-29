@@ -320,6 +320,16 @@ func (n *Node) loadState(rc *raft.Config) (bool, error) {
 		n.confState = snap.Metadata.ConfState
 		n.snapIndex.Store(snap.Metadata.Index)
 	}
+	// A snapshot only ever covers committed entries, so its index is a lower
+	// bound on the commit index. Raise a saved commit index that is below it:
+	// raft panics at restart when Commit < the snapshot index (#51). Pebble's
+	// WAL already makes that unreachable (the snapshot's synced write covers
+	// the earlier HardState writes); this guard does not depend on it.
+	if !raft.IsEmptyHardState(hs) && !raft.IsEmptySnap(snap) && hs.Commit < snap.Metadata.Index {
+		n.log.Warningf("raftnode: saved commit index %d is below the snapshot index %d; using %d",
+			hs.Commit, snap.Metadata.Index, snap.Metadata.Index)
+		hs.Commit = snap.Metadata.Index
+	}
 	if err := n.storage.SetHardState(hs); err != nil {
 		return false, fmt.Errorf("raftnode: load hard state: %w", err)
 	}
@@ -614,8 +624,8 @@ func (n *Node) apply(b applyBatch) error {
 	// A leadership change after applying, so results committed in this
 	// Ready still reach their callers: anything still waiting may never
 	// commit, so fail it now instead of letting it wait for its deadline.
-	if n.leadershipChanged(b.softState) {
-		n.failPending(ErrLeadershipLost)
+	if fail, keepLocal := n.leadershipChanged(b.softState); fail {
+		n.failPending(ErrLeadershipLost, keepLocal)
 	}
 	return nil
 }
@@ -742,24 +752,33 @@ func (n *Node) noteLeader(lead uint64, now time.Time) {
 }
 
 // leadershipChanged records a SoftState change and reports whether pending
-// proposals should be failed: the known leader changed, or this node stopped
-// being leader.
+// proposals should be failed (the known leader changed, or this node stopped
+// being leader) and, if so, whether the ones this node appended as leader
+// should be kept.
 //
 // Winning an election with no known leader is not a change: Status reports
 // leader before this Ready is persisted, so a proposal may already be waiting
 // here, accepted by this node as leader. Anything forwarded to the old leader
 // failed when that leader went away, and a proposal made with no known leader
 // was blocked in raft.Propose until now.
-func (n *Node) leadershipChanged(ss *raft.SoftState) bool {
+//
+// SoftState only shows the latest leadership of a Ready, so when an election
+// finishes between two Readies (slow fsyncs) the "no leader" step is never
+// seen: the leader goes straight from the old one to this node. Proposals
+// forwarded to the old leader may be lost and are failed, as on any change;
+// proposals this node appended as the new leader are in its own log and are
+// kept, or they would fail although they commit.
+func (n *Node) leadershipChanged(ss *raft.SoftState) (fail, keepLocal bool) {
 	if ss == nil {
-		return false
+		return false, false
 	}
 	wasLeader := n.isLeader
 	gained := n.lead == raft.None && ss.Lead == n.cfg.ID
+	tookOver := n.lead != raft.None && n.lead != n.cfg.ID && ss.Lead == n.cfg.ID && ss.RaftState == raft.StateLeader
 	changed := (ss.Lead != n.lead && !gained) || (wasLeader && ss.RaftState != raft.StateLeader)
 	n.lead, n.isLeader = ss.Lead, ss.RaftState == raft.StateLeader
 	n.knownLead.Store(ss.Lead)
-	return changed
+	return changed, changed && tookOver
 }
 
 // Propose appends data to the log and waits until this node has applied it,
@@ -782,7 +801,11 @@ func (n *Node) propose(ctx context.Context, data []byte, checkLeader bool) (any,
 	// blocked because the leader went away after the check below (#27).
 	pctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	id, ch := n.register(cancel)
+	// local: Raft already has this node as leader, so the entry goes into
+	// this node's own log rather than being forwarded. The cached leader
+	// answers on a steady leader; Raft is asked only when it disagrees.
+	local := n.knownLead.Load() == n.cfg.ID || n.raft.Status().Lead == n.cfg.ID
+	id, ch := n.register(cancel, local)
 	defer n.forget(id)
 
 	// Registered first, so a leader lost after this check is caught: its
@@ -885,19 +908,20 @@ type outcome struct {
 type waiter struct {
 	ch     chan outcome       // buffered (1)
 	cancel context.CancelFunc // releases its raft.Propose call; may be nil
+	local  bool               // proposed while Raft had this node as leader
 }
 
 // register picks a random proposal ID. IDs only need to be unique among the
 // proposals currently waiting on this node; 64 random bits make a clash with
 // an older entry still in the log vanishingly unlikely.
-func (n *Node) register(cancel context.CancelFunc) (uint64, chan outcome) {
+func (n *Node) register(cancel context.CancelFunc, local bool) (uint64, chan outcome) {
 	ch := make(chan outcome, 1)
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	for {
 		id := rand.Uint64()
 		if _, taken := n.waiters[id]; id != 0 && !taken {
-			n.waiters[id] = waiter{ch: ch, cancel: cancel}
+			n.waiters[id] = waiter{ch: ch, cancel: cancel, local: local}
 			return id, ch
 		}
 	}
@@ -920,11 +944,15 @@ func (n *Node) deliver(id uint64, res any) {
 }
 
 // failPending fails every proposal still waiting on this node, including
-// one still blocked in raft.Propose.
-func (n *Node) failPending(err error) {
+// one still blocked in raft.Propose. With keepLocal it leaves the ones
+// proposed while this node was leader (see leadershipChanged).
+func (n *Node) failPending(err error, keepLocal bool) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	for id, w := range n.waiters {
+		if keepLocal && w.local {
+			continue
+		}
 		w.ch <- outcome{err: err} // buffered, never blocks
 		if w.cancel != nil {
 			w.cancel()

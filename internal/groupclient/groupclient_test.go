@@ -113,6 +113,14 @@ func newTestGroup(t *testing.T, n int, cfg Config) *testGroup {
 		go func() { _ = s.Serve(lis) }()
 		t.Cleanup(s.Stop)
 	}
+	// The fake nodes answer Status at once (a "down" one with Unavailable),
+	// so a status round normally ends as soon as every reply is in and a
+	// long timeout costs nothing. The 100 ms default was too tight under
+	// -race on a loaded machine: a reply that arrived late was left out, and
+	// a test that checks which node discovery picks failed (#46 review).
+	if cfg.StatusTimeout == 0 {
+		cfg.StatusTimeout = 2 * time.Second
+	}
 	cfg.DialOptions = append(cfg.DialOptions, grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
 		if lis, ok := listeners[addr]; ok {
 			return lis.DialContext(ctx)

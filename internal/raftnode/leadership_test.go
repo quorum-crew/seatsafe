@@ -209,30 +209,39 @@ func TestProposalDuringElectionIsNotFailed(t *testing.T) {
 }
 
 // What a SoftState update does to a proposal waiting on the node, for every
-// transition. Only winning an election with no known leader leaves it waiting.
+// transition. Winning an election with no known leader leaves it waiting.
+// Taking over straight from another leader (the "no leader" step fell
+// between two Readies) leaves it waiting only if it was proposed while Raft
+// already had this node as leader (local); a forwarded one is failed.
 func TestLeadershipTransitions(t *testing.T) {
 	const self, other, third = 1, 2, 3
 	for _, tc := range []struct {
 		name     string
 		lead     uint64
 		isLeader bool
+		local    bool
 		ss       *raft.SoftState
 		fails    bool
 	}{
 		{name: "no SoftState", lead: other},
 		{name: "candidate with no leader", ss: &raft.SoftState{RaftState: raft.StateCandidate}},
 		{name: "none to self", ss: &raft.SoftState{Lead: self, RaftState: raft.StateLeader}},
-		{name: "old leader to self", lead: other, ss: &raft.SoftState{Lead: self, RaftState: raft.StateLeader}, fails: true},
+		{name: "old leader to self, forwarded", lead: other, ss: &raft.SoftState{Lead: self, RaftState: raft.StateLeader}, fails: true},
+		{name: "old leader to self, proposed as leader", lead: other, local: true, ss: &raft.SoftState{Lead: self, RaftState: raft.StateLeader}},
+		{name: "none to self, proposed as leader", local: true, ss: &raft.SoftState{Lead: self, RaftState: raft.StateLeader}},
 		{name: "none to other", ss: &raft.SoftState{Lead: other, RaftState: raft.StateFollower}, fails: true},
 		{name: "known leader to none", lead: other, ss: &raft.SoftState{RaftState: raft.StateCandidate}, fails: true},
 		{name: "known leader to another", lead: other, ss: &raft.SoftState{Lead: third, RaftState: raft.StateFollower}, fails: true},
 		{name: "self steps down to none", lead: self, isLeader: true, ss: &raft.SoftState{RaftState: raft.StateFollower}, fails: true},
 		{name: "self deposed by other", lead: self, isLeader: true, ss: &raft.SoftState{Lead: other, RaftState: raft.StateFollower}, fails: true},
+		{name: "self deposed by other, proposed as leader", lead: self, isLeader: true, local: true, ss: &raft.SoftState{Lead: other, RaftState: raft.StateFollower}, fails: true},
+		{name: "self steps down, proposed as leader", lead: self, isLeader: true, local: true, ss: &raft.SoftState{RaftState: raft.StateFollower}, fails: true},
+		{name: "known leader to another, proposed as leader", lead: other, local: true, ss: &raft.SoftState{Lead: third, RaftState: raft.StateFollower}, fails: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n := &Node{cfg: Config{ID: self}, storage: raft.NewMemoryStorage(), waiters: map[uint64]waiter{},
 				lead: tc.lead, isLeader: tc.isLeader}
-			_, ch := n.register(nil)
+			_, ch := n.register(nil, tc.local)
 			if err := n.apply(applyBatch{softState: tc.ss}); err != nil {
 				t.Fatal(err)
 			}
@@ -306,7 +315,7 @@ func TestFailPendingReleasesBlockedPropose(t *testing.T) {
 		}
 	}
 	time.Sleep(50 * time.Millisecond) // let it reach raft.Propose
-	n.failPending(ErrLeadershipLost)
+	n.failPending(ErrLeadershipLost, false)
 	if err := waitErr(t, errc, time.Second); !errors.Is(err, ErrLeadershipLost) {
 		t.Fatalf("blocked proposal returned %v, want ErrLeadershipLost", err)
 	}
