@@ -289,7 +289,7 @@ time and the Grafana screenshots are in
 
 | Measurement | Result |
 |---|---|
-| Highest rate with p99 under 100 ms (fresh seats) | 7500 orders/s |
+| Highest rate with p99 under 100 ms (fresh seats) | 7,500 orders/s in all three repeats; the ramp then ran out of fresh seats, so this is the highest rate tested, not a ceiling |
 | Throughput at 80% of that rate: orders/s achieved, confirmed/s | 6000 achieved, 6000 confirmed |
 | Latency at that rate: p50 / p99 / p99.9 | 2.1 / 7.7 / 27.5 ms |
 | Flash sale and 10,000 closed-loop users: confirmed/s, p99 | flash sale at 6000/s: 1572 confirmed/s, p99 9.5 ms. 10,000 users: 2386 confirmed/s, p99 5 s, overloaded ([open note](docs/results/2026-11-30-aws/README.md#open-users-10k)) |

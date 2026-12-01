@@ -2,6 +2,8 @@
 
 Everything SeatSafe was measured on in AWS: a 500-run chaos campaign overnight, then the measurement day (`scripts/aws-day.sh`, steps c to g). Every run passed its audit and its bookings verdict: 500 of 500 in the campaign, 83 of 83 on the day.
 
+The tick step (25 vs 50 ms) was skipped; tick length was not compared on AWS. All failover numbers are at 25 ms ticks.
+
 - [summary.md](summary.md): the measurement day's summary, as the script wrote it.
 - [run-times.md](run-times.md): start and end of every run of the day, in Arizona time.
 - [screenshots/](screenshots): Grafana, for seven of those runs.
@@ -39,7 +41,7 @@ Seed 20261130, 300 orders/s, about 35 s of load a run, Nov 29 16:49 to Nov 30 05
 | Other audit violations (rules b to e) | 0 |
 | UNKNOWN orders | 0 |
 | Runs with more than one election | 29 (26 of them zone outages) |
-| Stale browses | 41, in 31 runs (28 with a paused leader, 9 partitioned, 2 zone outage, 1 killed, 1 control) |
+| Stale browses | 41 browses, in 31 of the 500 runs. By fault (browses): 28 with a paused leader, 9 partitioned, 2 zone outage, 1 killed, 1 control |
 
 ### Failover by fault and target
 
@@ -99,7 +101,7 @@ Three repeats of 60 s each unless said otherwise; every cell is the mean of its 
 | single-node | 1 replica | 3 | 6000 | 6000 | 1.0 | 3.1 | 23.5 | 0 |
 | single-node | 3 replicas | 3 | 6000 | 6000 | 2.2 | 8.9 | 28.2 | 0 |
 
-- **Ramp.** The highest rate with p99 under 100 ms was 7500 orders/s. The fixed-rate steps ran at 80% of it, 6000.
+- **Ramp.** The highest rate that kept p99 under 100 ms was 7,500 orders/s in all three repeats (p99 at that step: 49.1, 44.3 and 38.4 ms). In all three the ramp then stopped in its 8,000 step because the dataset ran out of fresh seats, not because the latency limit was passed. So 7,500 is the highest rate the ramp could test with 1,000,000 seats, not a measured ceiling. The fixed-rate steps ran at 80% of it, 6000.
 - **Flash sale.** At 6000 orders/s only 1572 are confirmed: the rest ask for seats that are already taken and are refused.
 - **Cross-shard.** A fifth of the orders across two shards (2PC) takes p99 from 7.8 to 37.1 ms and p99.9 from 41 to 411 ms at the same rate.
 - **Pipeline.** With `RAFT_LEADER_SEND_FIRST` and `RAFT_EARLY_APPLY` on, p99 is 7.6 ms against 9.6 ms and p99.9 28.4 against 33.2 ms; p50 and throughput are the same.
@@ -160,9 +162,9 @@ What the runs show:
 | 2 | 16,662 | 2,330 | 11,210 | 95,495 | 280 | 5001 | 5 | 2 |
 | 3 | 15,692 | 2,279 | 31,815 | 129,321 | 188 | 5001 | 10 | 2 |
 
-- 10,000 closed-loop users with no think time offer 16,000 to 19,000 orders/s, more than twice the 7500 the ramp found. So the cluster is overloaded by design in this step.
+- 10,000 closed-loop users with no think time offer 16,000 to 19,000 orders/s, more than twice the 7,500 the ramp reached. So the cluster is overloaded by design in this step.
 - The flash sale's load falls mostly on shard 3 (it commits about 15,000 entries/s in the screenshots, the other two about 5,000). Its Raft term starts at 2 after the reset and ends at 5 to 14: 3 to 12 elections in 65 s with no fault injected. Shards 1 and 2 stay at term 2.
-- The UNKNOWN orders (1 to 2% of them) are orders that got no answer within the load generator's 5 s retry budget, which is also where p99 sits.
+- The UNKNOWN orders are 1.8%, 1.1% and 3.4% of the orders sent in the three repeats (20,219 of 1,124,552; 11,210 of 999,708; 31,815 of 941,543). They are orders that got no answer within the load generator's 5 s retry budget, which is also where p99 sits.
 - The same flash sale at 6000 orders/s, open loop, has none of this: term 2 throughout, 0 UNKNOWN, 0 retries, p99 9.5 ms.
 
 What is not known: why the overloaded shard loses its leader. The screenshots of repeat 1 show followers of shard 3 up to 7,500 entries behind and the term climbing from 14:44:30. Whether heartbeats are delayed behind the appends, or the leader's loop is starved, was not looked into. Until it is, read the `users-10k` row as "safe under overload, not stable under overload".
@@ -187,7 +189,7 @@ The dashboard's panels are rates over Prometheus scrapes. Over windows this shor
 
 | Step, repeat, run | Start | End | Result |
 |---|---|---|---|
-| ramp, 1 | 14:28:44 | 14:31:28 | highest rate with p99 under 100 ms: 7500 orders/s (median of three) |
+| ramp, 1 | 14:28:44 | 14:31:28 | 7,500 orders/s with p99 under 100 ms, as in all three repeats; stopped in the 8,000 step, out of fresh seats |
 
 ![Ramp: confirmed bookings, outcomes and latency](screenshots/ramp-throughput-latency.png)
 ![Ramp: single-shard and cross-shard bookings, browses, leader and term per shard](screenshots/ramp-leaders-terms.png)
@@ -237,7 +239,9 @@ Shard 3's leader moves from node 2 to node 3 and its term from 2 to 3; one stora
 |---|---|---|---|
 | faults, 2, run 9 | 15:32:33 | 15:33:10 | us-east-1c down at 15:32:41; every order answered; client failover 402 ms, Raft 278 ms |
 
-Shard 2's leader was in the zone: it moves from node 3 to node 2 and its term from 2 to 3. The "storage nodes up" panels do not show the three nodes going down in this window; the leader and term panels and the router's leader changes do show the failover.
+Shard 2's leader was in the zone: it moves from node 3 to node 2 and its term from 2 to 3.
+
+The outage is a kill, not a network cut: the zone's five containers (coordinator, router and one node of each shard) get `docker kill -s KILL` and are started again when the fault is healed (`internal/chaos/faults.go:191` and `:295`, `internal/clusterctl/remote.go:83`). In this run they were killed at 15:32:41.9 and started again 6.7 s later. Prometheus scrapes every 5 s and recorded one failed scrape for each of the zone's three storage nodes, at 15:32:46 to 15:32:47. The dashboard drew this window with a point about every 15 s, and a query at that step (15:32:30, 15:32:45, 15:33:00) returns 9 nodes up each time: none of the points fell on the failed scrape, so both "storage nodes up" panels stay at 9 and 1. The outage shows in the leader and term panels (second screenshot) and in the router's retries, failover time and leader changes (fourth).
 
 ![Zone outage: confirmed bookings, outcomes and latency](screenshots/az-outage-1c-throughput-latency.png)
 ![Zone outage: bookings, browses, leader and term per shard](screenshots/az-outage-1c-leaders-terms.png)
