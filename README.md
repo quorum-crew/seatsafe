@@ -282,32 +282,36 @@ every storage and coordinator node.
 ## Results
 
 Laptop measurements from during development are in [docs/results](docs/results). The numbers
-below come from the AWS cluster (`scripts/aws-day.sh`, `results/aws/summary.md`) and are filled
-in after the measurement day.
+below come from the AWS cluster (`scripts/aws-day.sh`): 19 hosts in three availability zones of
+us-east-1, 1,000,000 seats, `main` at `b5a9e7f`, Nov 29 to 30. The full tables, every run's
+time and the Grafana screenshots are in
+[docs/results/2026-11-30-aws](docs/results/2026-11-30-aws/README.md).
 
 | Measurement | Result |
 |---|---|
-| Highest rate with p99 under 100 ms (fresh seats) | TODO(AWS) |
-| Throughput at 80% of that rate: orders/s achieved, confirmed/s | TODO(AWS) |
-| Latency at that rate: p50 / p99 / p99.9 | TODO(AWS) |
-| Flash sale and 10,000 closed-loop users: confirmed/s, p99 | TODO(AWS) |
-| Cross-shard orders (20%): throughput, p99 | TODO(AWS) |
-| Scaling: 1, 2 and 3 shards; 1 against 3 replicas | TODO(AWS) |
+| Highest rate with p99 under 100 ms (fresh seats) | 7,500 orders/s in all three repeats; the ramp then ran out of fresh seats, so this is the highest rate tested, not a ceiling |
+| Throughput at 80% of that rate: orders/s achieved, confirmed/s | 6000 achieved, 6000 confirmed |
+| Latency at that rate: p50 / p99 / p99.9 | 2.1 / 7.7 / 27.5 ms |
+| Flash sale and 10,000 closed-loop users: confirmed/s, p99 | flash sale at 6000/s: 1572 confirmed/s, p99 9.5 ms. 10,000 users: 2386 confirmed/s, p99 5 s, overloaded ([open note](docs/results/2026-11-30-aws/README.md#open-users-10k)) |
+| Cross-shard orders (20%): throughput, p99 | 6000 orders/s, p99 37.1 ms (7.8 ms with none) |
+| Scaling: 1, 2 and 3 shards; 1 against 3 replicas | p99 at 6000 orders/s: 166 / 9.0 / 8.8 ms; 3.1 against 8.9 ms |
+
+Median over the 500-run campaign, 55 or 56 runs per row:
 
 | Fault | Client failover | Raft failover |
 |---|---|---|
-| Leader killed, shard | TODO(AWS) | TODO(AWS) |
-| Leader paused, shard | TODO(AWS) | TODO(AWS) |
-| Leader partitioned, shard | TODO(AWS) | TODO(AWS) |
-| Leader killed, coordinator | TODO(AWS) | TODO(AWS) |
-| Leader paused, coordinator | TODO(AWS) | TODO(AWS) |
-| Leader partitioned, coordinator | TODO(AWS) | TODO(AWS) |
+| Leader killed, shard | 395 ms | 318 ms |
+| Leader paused, shard | 614 ms | 313 ms |
+| Leader partitioned, shard | 614 ms | 334 ms |
+| Leader killed, coordinator | 398 ms | 303 ms |
+| Leader paused, coordinator | 1120 ms | 293 ms |
+| Leader partitioned, coordinator | 1119 ms | 308 ms |
 
 | Measurement | Result |
 |---|---|
-| Zone outage: orders answered during the outage | TODO(AWS) |
-| Chaos campaign: runs passed (audit and bookings verdict), of 500 | TODO(AWS) |
-| Double-booked seats over the whole campaign | TODO(AWS) |
+| Zone outage: orders answered during the outage | 100% in each of 55 outages (177,793 orders) |
+| Chaos campaign: runs passed (audit and bookings verdict), of 500 | 500 |
+| Double-booked seats over the whole campaign | 0 (5,522,783 seats confirmed) |
 
 ## Layout
 
